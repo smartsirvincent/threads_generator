@@ -129,6 +129,8 @@ export default function MaterialPage({ heading }) {
     setProgress({ done: 0, total: totalUnits, current: chosen[0]?.name || '' });
 
     const out = [];
+    // 這批的人物起點:每個療程 +1 換一個人,同療程的不同比例共用同一人
+    const personSeedBase = Math.floor(Date.now() / 1000);
     for (let idx = 0; idx < chosen.length; idx++) {
       const t = chosen[idx];
       setProgress({ done: doneUnits, total: totalUnits, current: t.name });
@@ -162,6 +164,7 @@ export default function MaterialPage({ heading }) {
           brand: profile.brand, brand_persona: profile.brand_persona,
           logoUrl: null, useLogo: false, // logo 改用 Cloudinary 後製疊圖,不讓 AI 畫
           textMode, includePerson, personDescription: '',
+          personSeed: personSeedBase + idx,  // 每個療程換一個人
           clinic, materialType, scenePrompt: medicalSceneByKey(scene).en,
         };
 

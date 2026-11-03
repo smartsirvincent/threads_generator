@@ -3,7 +3,7 @@
 import { NextResponse } from 'next/server';
 import { submitImageV2, pollImageV2, downloadImage } from '@/lib/kie-image.js';
 import { uploadToCloudinary, hasCloudinary } from '@/lib/cloudinary.js';
-import { isMedical, MEDICAL_AESTHETIC_STYLE, MEDICAL_DEFAULT_PERSON, MEDICAL_PROMO_STYLE, clinicContextText } from '@/lib/verticals.js';
+import { isMedical, MEDICAL_AESTHETIC_STYLE, buildPersonVariant, PERSON_UNIQUENESS_RULE, MEDICAL_PROMO_STYLE, clinicContextText } from '@/lib/verticals.js';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -64,7 +64,7 @@ function buildTextRenderInstructions({ textMode, title, subtitle, copyShort, cop
 function buildProductPrompt({
   product, title, subtitle, copyShort, copyLong, brand, brand_persona,
   useLogo, hasCompositionRef, textMode,
-  includePerson, personDescription, compositionPrompt,
+  includePerson, personDescription, personSeed, compositionPrompt,
 }) {
   if (!product) return STYLE_PROMPT;
   const parts = [];
@@ -131,7 +131,7 @@ function buildProductPrompt({
 function buildMedicalPrompt({
   product, title, subtitle, copyShort, copyLong, brand, brand_persona,
   useLogo, hasCompositionRef, textMode,
-  includePerson, personDescription, compositionPrompt,
+  includePerson, personDescription, personSeed, compositionPrompt,
   hasReference, referenceIsProduct, clinic,
   materialType, scenePrompt,
 }) {
@@ -166,7 +166,7 @@ function buildMedicalPrompt({
 
   // 人物:醫美主體大多是人;預設帶入透亮膚況女性
   if (includePerson) {
-    const desc = (personDescription || '').trim() || MEDICAL_DEFAULT_PERSON;
+    const desc = (personDescription || '').trim() || buildPersonVariant(personSeed ?? Date.now());
     parts.push(`Feature a person as the hero: ${desc}. Focus on realistic, radiant, healthy skin with natural texture (visible pores kept, no plastic over-smoothing). Natural, confident, relaxed expression. This is beauty/skincare photography, tasteful and elegant.`);
   } else {
     parts.push('No human figure required — build a still-life / environment composition (e.g. elegant clinic corner, skincare-adjacent props, soft fabric, marble, flowers) that conveys the treatment benefit abstractly.');

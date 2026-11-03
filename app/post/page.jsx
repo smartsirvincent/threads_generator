@@ -270,7 +270,7 @@ function PostPageInner() {
     return ''; // 無法轉存就不疊 logo(至少圖能出來)
   }
   // 圖片型主題:先有文案,再依「文案內容 + 圖片提示詞 + 療程」產圖(submit→poll→finalize→疊LOGO)
-  async function genImageForPost({ topic, caption, treatment, logoUrl }) {
+  async function genImageForPost({ topic, caption, treatment, logoUrl, personSeed }) {
     const product = treatment || { name: topic.name, features: '', image_focus: topic.imagePrompt || '' };
     const inj = topic.inject || {};
     // 圖上文字:主標=療程名(若帶入名稱)、副標=優惠價(若帶入價格,取第一組較精簡)
@@ -283,6 +283,7 @@ function PostPageInner() {
         product, title, subtitle, copy: caption, copyShort: (caption || '').slice(0, 120), copyLong: caption,
         brand: profile.brand, brand_persona: profile.brand_persona,
         useLogo: false, logoUrl: null, textMode: 'title_sub', includePerson: true, personDescription: '',
+        personSeed: personSeed ?? Math.floor(Date.now() / 1000),  // 每則貼文換一個人,避免整批模特兒長得一樣
         compositionPrompt: topic.imagePrompt || '', clinic, materialType: 'promo', scenePrompt: '', ratio: '1:1',
       }),
     });
@@ -334,6 +335,8 @@ function PostPageInner() {
     // 綁定療程:依「輪流 / 指定比例」排出取用清單,產文時輪替帶入
     const pickList = buildTreatmentPickList(selected);
     let done = 0, cursor = 0;
+    // 這批圖的人物起點:每則 +1 換一個人
+    const imgSeedBase = Math.floor(Date.now() / 1000);
     const CONC = 3;
     async function worker() {
       while (cursor < n) {
@@ -351,7 +354,7 @@ function PostPageInner() {
           // 產文時一併產圖:先產文(上面)→ 再依文案內容產圖
           if (wantImages && r.ok && text && !text.startsWith('⚠')) {
             try {
-              const url = await genImageForPost({ topic: selected, caption: text, treatment: tp, logoUrl });
+              const url = await genImageForPost({ topic: selected, caption: text, treatment: tp, logoUrl, personSeed: imgSeedBase + i });
               results[i] = { ...results[i], imageUrl: url, imgBusy: false };
             } catch (e) { results[i] = { ...results[i], imgBusy: false, imgErr: String(e.message).slice(0, 120) }; }
             setGens(results.filter(Boolean));

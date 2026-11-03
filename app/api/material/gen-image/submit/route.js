@@ -20,7 +20,7 @@ export async function POST(req) {
       product, title, subtitle, copy, copyShort, copyLong,
       brand, brand_persona,
       refUrl, logoUrl, useLogo, compositionRefUrl,
-      textMode = 'title_sub', includePerson = false, personDescription = '', compositionPrompt = '',
+      textMode = 'title_sub', includePerson = false, personDescription = '', personSeed, compositionPrompt = '',
       clinic = null, referenceIsProduct = false, materialType = 'brand', scenePrompt = '',
       ratio = '1:1',
     } = b;
@@ -39,6 +39,7 @@ export async function POST(req) {
       textMode: mode,
       includePerson: !!includePerson,
       personDescription,
+      personSeed,
       compositionPrompt,
       hasReference,
       referenceIsProduct: !!referenceIsProduct,
