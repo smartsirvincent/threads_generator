@@ -3,7 +3,7 @@
 import { NextResponse } from 'next/server';
 import { submitImageV2, pollImageV2, downloadImage } from '@/lib/kie-image.js';
 import { uploadToCloudinary, hasCloudinary } from '@/lib/cloudinary.js';
-import { isMedical, MEDICAL_AESTHETIC_STYLE, buildPersonVariant, PERSON_UNIQUENESS_RULE, MEDICAL_PROMO_STYLE, clinicContextText } from '@/lib/verticals.js';
+import { isMedical, MEDICAL_AESTHETIC_STYLE, buildPersonVariant, buildShotVariant, PERSON_UNIQUENESS_RULE, MEDICAL_PROMO_STYLE, clinicContextText } from '@/lib/verticals.js';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -151,6 +151,8 @@ function buildMedicalPrompt({
   // 指定情景 (scene)
   const scene = (scenePrompt || '').trim();
   if (scene) parts.push(`SCENE / SETTING: ${scene}`);
+  // 這張圖專屬的拍攝方向,避免整批是同一個公版
+  parts.push(buildShotVariant(personSeed ?? Date.now(), !scene));
 
   // 文字渲染 (沿用嚴格的 only-this-text 邏輯)
   parts.push(...buildTextRenderInstructions({ textMode, title, subtitle, copyShort, copyLong }));
