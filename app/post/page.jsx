@@ -431,9 +431,11 @@ function PostPageInner() {
     if (!when) { setError(NO_SCHED_MSG); return false; }
     try {
       const r = await fetch('/api/queue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'add', items: [{ text: g.text, imageUrl: g.imageUrl || '', ...(meta || gmeta()), scheduledTs: when }] }) });
-      if (!r.ok) throw new Error((await r.json()).error || `HTTP ${r.status}`);
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       if (!meta) removeGen(g.id);
-      setActMsg(`✓ 已排程 1 則(${new Date(when).toLocaleString('zh-TW')})`);
+      const got = d.assigned?.[0] || when;
+      setActMsg(`✓ 已排程 1 則(${new Date(got).toLocaleString('zh-TW')})${d.moved ? ' — 原時段已有同主題,自動往後排' : ''}`);
       return true;
     } catch (e) { setError('排程失敗:' + e.message); return false; }
   }
@@ -460,7 +462,7 @@ function PostPageInner() {
       const items = kept.map((g, i) => ({ text: g.text, imageUrl: g.imageUrl || '', ...gmeta(), scheduledTs: ts[i] }));
       const r = await fetch('/api/queue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'add', items }) });
       const d = await r.json(); if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-      setActMsg(`✓ 已送 ${d.added} 則到排程 — 到「🗓 排程」查看`);
+      setActMsg(`✓ 已送 ${d.added} 則到排程${d.moved ? `(其中 ${d.moved} 則因同主題同時段已有貼文,自動往後排)` : ''} — 到「🗓 排程」查看`);
       setGens((arr) => arr.filter((g) => !g.keep));
     } catch (e) { setActMsg(''); setError('送排程失敗:' + e.message); }
   }

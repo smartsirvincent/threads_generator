@@ -112,6 +112,22 @@ function SchedulePageInner() {
     catch (_) { setDailyAuto(!v); }
   }
   async function removeQ(id) { if (!confirm('確定刪除這則?')) return; await fetch('/api/queue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'remove', id }) }); loadQueue(); }
+  // 檢查並重排:不在指定時段 / 同主題同時段撞在一起的,往後排到最近的空時段
+  async function resolveSlots() {
+    setQMsg('檢查中…');
+    const NL = String.fromCharCode(10);
+    const tt = (ts) => new Date(ts).toLocaleString('zh-TW');
+    try {
+      const pre = await (await fetch('/api/queue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'resolveSlots', dry: true }) })).json();
+      if (!pre.changed) { setQMsg('✓ 檢查過了,沒有需要調整的'); return; }
+      const sample = (pre.changes || []).slice(0, 8).map((c) => `· ${c.topicName}:${tt(c.from)} → ${c.to ? tt(c.to) : '找不到空位'}`).join(NL);
+      const more = pre.changed > 8 ? `${NL}…還有 ${pre.changed - 8} 則` : '';
+      if (!confirm(`有 ${pre.changed} 則要往後重排:${NL}${NL}${sample}${more}${NL}${NL}確定重排?`)) { setQMsg(''); return; }
+      const d = await (await fetch('/api/queue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'resolveSlots' }) })).json();
+      setQMsg(`✓ 已重排 ${d.changed} 則${d.stuck ? `(${d.stuck} 則找不到空位)` : ''}`);
+      loadQueue();
+    } catch (e) { setQMsg('重排失敗:' + e.message); }
+  }
   async function clearPosted() { await fetch('/api/queue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'clearPosted' }) }); loadQueue(); }
   function startEdit(it) { setEditId(it.id); setEditText(it.text); }
   async function saveEdit(id) {
@@ -207,6 +223,7 @@ function SchedulePageInner() {
               <option value="">全部主題</option>
               {topicsInQueue.map((t) => <option key={t} value={t}>{t}</option>)}
             </select>
+            <button type="button" onClick={resolveSlots} className="btn-secondary text-xs">🧮 檢查並重排時段</button>
             <button type="button" onClick={reviewPrices} className="btn-gold text-xs">🔄 更新未發價格</button>
             <button type="button" onClick={clearPosted} className="btn-secondary text-xs">🧹 清除已發</button>
           </div>

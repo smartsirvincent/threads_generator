@@ -2,35 +2,47 @@
 import { NextResponse } from 'next/server';
 import { readQueue, writeQueue, readPriceChanges, publishThreads, appendPostLog, readTopics } from '@/lib/threads.js';
 import { hasCloudinary } from '@/lib/cloudinary.js';
+import { tzParts, validSlots, occupiedSet, isOnSlot, nextFreeSlot, slotKey } from '@/lib/slots.js';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
 const newId = () => `q-${Date.now()}-${Math.round(Math.random() * 1e6)}`;
 
-// 排程一律用台北時區判斷(伺服器跑 UTC)
-const TZ_MIN = 8 * 60;
-const tzParts = (ts) => {
-  const d = new Date(Number(ts) + TZ_MIN * 60000);
-  return { weekday: d.getUTCDay(), time: d.toISOString().slice(11, 16) };
-};
 // 屬於某主題的貼文,只能排在該主題設定的指定時段
-async function rejectOffSlot(add) {
+async function rejectOffSlot(add, topics) {
   const needCheck = add.filter((x) => x.topicId);
   if (!needCheck.length) return null;
-  const topics = await readTopics();
   for (const x of needCheck) {
     const tp = topics.find((t) => t.id === x.topicId);
     if (!tp) continue;
-    const slots = (tp.schedule || []).filter((sl) => /^\d{2}:\d{2}$/.test(sl.time || ''));
+    const slots = validSlots(tp);
     if (!slots.length) return `主題「${tp.name}」還沒有指定時段,不能排程。請先到排程頁設定週幾、幾點。`;
-    const p = tzParts(x.scheduledTs);
-    if (!slots.some((sl) => sl.weekday === p.weekday && sl.time === p.time)) {
+    if (!isOnSlot(slots, x.scheduledTs)) {
+      const p = tzParts(x.scheduledTs);
       const WD = ['日', '一', '二', '三', '四', '五', '六'];
       return `主題「${tp.name}」只能排在指定時段,週${WD[p.weekday]} ${p.time} 不在設定內。`;
     }
   }
   return null;
+}
+
+// 硬規則:同一主題的同一時段不能有兩篇。撞到就往後找下一個沒人佔的指定時段。
+function assignFreeSlots(add, existing, topics) {
+  const taken = occupiedSet(existing);
+  const moved = [];
+  for (const x of add) {
+    if (!x.topicId) { taken.add(slotKey('', x.scheduledTs)); continue; }
+    const tp = topics.find((t) => t.id === x.topicId);
+    const slots = tp ? validSlots(tp) : [];
+    if (!slots.length) { taken.add(slotKey(x.topicId, x.scheduledTs)); continue; }
+    if (taken.has(slotKey(x.topicId, x.scheduledTs))) {
+      const free = nextFreeSlot(slots, x.scheduledTs, taken, x.topicId);
+      if (free) { moved.push({ from: x.scheduledTs, to: free, topicName: x.topicName || tp.name }); x.scheduledTs = free; }
+    }
+    taken.add(slotKey(x.topicId, x.scheduledTs));
+  }
+  return moved;
 }
 
 // 對一段文字套用價格異動(舊→新),回 {text, changed, applied}
@@ -70,11 +82,13 @@ export async function POST(req) {
           scheduledTs: Number(x.scheduledTs) || Date.now(),
           status: 'pending', mediaId: '', permalink: '', error: '',
         }));
-      const bad = await rejectOffSlot(add);
+      const topics = await readTopics();
+      const bad = await rejectOffSlot(add, topics);
       if (bad) return NextResponse.json({ error: bad }, { status: 400 });
+      const moved = assignFreeSlots(add, items, topics);
       items = [...items, ...add];
       await writeQueue(items);
-      return NextResponse.json({ ok: true, added: add.length, total: items.length });
+      return NextResponse.json({ ok: true, added: add.length, total: items.length, moved: moved.length, movedDetail: moved.slice(0, 20), assigned: add.map((x) => x.scheduledTs) });
     }
     if (action === 'remove') {
       items = items.filter((x) => x.id !== body.id);
@@ -87,9 +101,24 @@ export async function POST(req) {
       return NextResponse.json({ ok: true, total: items.length });
     }
     if (action === 'update') {
-      items = items.map((x) => x.id === body.id ? { ...x, ...body.patch } : x);
+      const patch = body.patch || {};
+      let movedTo = 0;
+      // 改時間時同樣守「同主題同時段只能一篇」,撞到就往後排
+      if (patch.scheduledTs) {
+        const me = items.find((x) => x.id === body.id);
+        if (me && me.topicId) {
+          const tp = (await readTopics()).find((t) => t.id === me.topicId);
+          const slots = tp ? validSlots(tp) : [];
+          const taken = occupiedSet(items.filter((x) => x.id !== body.id));
+          if (slots.length && taken.has(slotKey(me.topicId, patch.scheduledTs))) {
+            const free = nextFreeSlot(slots, Number(patch.scheduledTs), taken, me.topicId);
+            if (free) { patch.scheduledTs = free; movedTo = free; }
+          }
+        }
+      }
+      items = items.map((x) => x.id === body.id ? { ...x, ...patch } : x);
       await writeQueue(items);
-      return NextResponse.json({ ok: true });
+      return NextResponse.json({ ok: true, movedTo });
     }
     // 立即發送「單一」貼文(1 篇 1 篇發)
     if (action === 'postNow') {
@@ -107,6 +136,42 @@ export async function POST(req) {
         await writeQueue(items);
         return NextResponse.json({ error: e.message }, { status: 500 });
       }
+    }
+    // 全盤檢查並重排:①不在指定時段的 ②同主題同時段撞在一起的 → 往後排到最近的空時段
+    // body.dry = true 只回報不寫入
+    if (action === 'resolveSlots') {
+      const topics = await readTopics();
+      const slotsOf = (id) => { const tp = topics.find((t) => t.id === id); return tp ? validSlots(tp) : []; };
+      const taken = new Set();
+      // 已發的、沒綁主題的、主題沒設時段的,都當成固定不動,先佔位
+      const movable = [];
+      for (const it of items) {
+        const slots = it.topicId ? slotsOf(it.topicId) : [];
+        if (it.status !== 'pending' || !it.topicId || !slots.length) { taken.add(slotKey(it.topicId, it.scheduledTs)); continue; }
+        movable.push(it);
+      }
+      movable.sort((a, b) => (a.scheduledTs || 0) - (b.scheduledTs || 0));
+      // 第一輪:本來就合規又沒撞的,原地不動先佔位
+      const rest = [];
+      for (const it of movable) {
+        const slots = slotsOf(it.topicId);
+        if (isOnSlot(slots, it.scheduledTs) && !taken.has(slotKey(it.topicId, it.scheduledTs))) { taken.add(slotKey(it.topicId, it.scheduledTs)); continue; }
+        rest.push(it);
+      }
+      // 第二輪:其餘的往後找空位(不往回排到過去)
+      const now = Date.now();
+      const changes = [];
+      for (const it of rest) {
+        const slots = slotsOf(it.topicId);
+        const from = Math.max(Number(it.scheduledTs) || now, now);
+        const free = nextFreeSlot(slots, from, taken, it.topicId);
+        if (!free) { changes.push({ id: it.id, topicName: it.topicName, from: it.scheduledTs, to: null }); continue; }
+        taken.add(slotKey(it.topicId, free));
+        changes.push({ id: it.id, topicName: it.topicName, from: it.scheduledTs, to: free });
+        if (!body.dry) it.scheduledTs = free;
+      }
+      if (!body.dry && changes.some((c) => c.to)) await writeQueue(items);
+      return NextResponse.json({ ok: true, dry: !!body.dry, changed: changes.filter((c) => c.to).length, stuck: changes.filter((c) => !c.to).length, changes: changes.slice(0, 200) });
     }
     // 更新未發價格:預覽(哪些待發貼文會被改) / 套用
     if (action === 'refreshPreview') {
