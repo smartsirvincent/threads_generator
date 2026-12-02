@@ -41,7 +41,7 @@ ${rawText.slice(0, 4000)}
 
 請把價格對應到每個療程,回 JSON。`;
 
-    const parsed = await callJSON({ system: SYSTEM, user, maxTokens: 2000, temperature: 0.2 });
+    const parsed = await callJSON({ system: SYSTEM, user, maxTokens: 4000 });
     const list = Array.isArray(parsed.prices) ? parsed.prices : [];
 
     // 只保留清單內的名稱,並確保每個療程都有一筆(找不到給空字串)

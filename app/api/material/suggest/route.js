@@ -9,7 +9,7 @@ import { COUPON_RULE } from '@/lib/copy-rules.js';
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
-const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-4-5';
+const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 
 let _client = null;
 function client() {
@@ -140,8 +140,8 @@ async function analyzeComposition(imageUrl) {
     const { data, media_type } = await fetchAsBase64(imageUrl);
     const resp = await client().messages.create({
       model: MODEL,
-      max_tokens: 1500,
-      temperature: 0.4,
+      max_tokens: 4000,
+      output_config: { effort: 'low' },
       system: VISION_SYSTEM,
       messages: [{
         role: 'user',
@@ -190,7 +190,7 @@ ${medical && promo ? '\n**素材類型**: 促銷型(要催單、帶價格/優惠
     ? (promo ? SUGGEST_SYSTEM_MEDICAL_PROMO : SUGGEST_SYSTEM_MEDICAL)
     : SUGGEST_SYSTEM;
   const parsed = await callJSON({
-    system, user, maxTokens: 2000, temperature: 0.9,
+    system, user, maxTokens: 4000,
   });
   if (!Array.isArray(parsed.titles) || parsed.titles.length < 1) {
     throw new Error('LLM 回傳格式錯誤:缺少 titles 陣列');

@@ -17,7 +17,7 @@ export async function POST(req) {
 **提示詞/方向**: ${prompt || name}
 ${culture ? '(這是純泰國文化/旅遊主題,變數請圍繞文化/旅遊,不要出現產品/療程/品牌)' : ''}
 請為此主題設計 2-3 個區分變數維度,直接回 JSON。`;
-    const parsed = await callJSON({ system: SYSTEM, user, maxTokens: 3000, temperature: 0.85 });
+    const parsed = await callJSON({ system: SYSTEM, user, maxTokens: 3000 });
     const varOptions = (Array.isArray(parsed.varOptions) ? parsed.varOptions : [])
       .filter((o) => o && o.label).slice(0, 3)
       .map((o) => ({ label: String(o.label).slice(0, 20), values: Array.isArray(o.values) ? o.values.filter(Boolean).map((v) => String(v).slice(0, 40)).slice(0, 20) : [] }));
