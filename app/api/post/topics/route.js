@@ -7,9 +7,9 @@ export const runtime = 'nodejs';
 export const maxDuration = 120;
 
 const TYPE_HINT = {
-  text: '純文字短貼文(Threads,120-300字,口語、有 hook、易互動)',
+  text: '純文字短貼文(Threads,100-200字,只講一個點、口語、有 hook、易互動)',
   long: '長文(400-500字,故事/衛教/深度觀點,層次分明)',
-  image: '圖片貼文(以一張圖為主,文字精簡當圖說;主題要有清楚視覺畫面)',
+  image: '圖片貼文(以一張圖為主,文字精簡當圖說 80-200 字;主題要有清楚視覺畫面)',
 };
 
 const SYSTEM = `你是醫美診所「泰國醫美 Best Friend」的社群內容策略師,口吻像親暱真誠的閨蜜。

@@ -43,9 +43,9 @@ function firstLogo(profile) {
   return '';
 }
 const TYPES = [
-  { key: 'text', label: '純文字', emoji: '📝' },
-  { key: 'long', label: '長文', emoji: '📄' },
-  { key: 'image', label: '圖片', emoji: '🖼' },
+  { key: 'text', label: '純文字', emoji: '📝', len: '100-200字' },
+  { key: 'long', label: '長文', emoji: '📄', len: '400-500字' },
+  { key: 'image', label: '圖片', emoji: '🖼', len: '80-200字' },
 ];
 const typeMeta = (k) => TYPES.find((t) => t.key === k) || TYPES[0];
 const newId = () => `t-${Date.now()}-${Math.round(Math.random() * 1e6)}`;
@@ -527,7 +527,7 @@ function PostPageInner() {
             <h2 className="font-display text-sm font-semibold text-sand-800">1. AI 推薦主題</h2>
             <div className="flex flex-wrap items-end gap-3">
               <div><label className="label text-xs">型別</label>
-                <div className="flex gap-1.5">{TYPES.map((t) => (<button key={t.key} type="button" onClick={() => setBsType(t.key)} className={`rounded-full border px-3 py-1 text-xs ${bsType === t.key ? 'border-brand-500 bg-brand-100 text-brand-800' : 'border-sand-200 bg-white text-sand-600 hover:bg-brand-50'}`}>{t.emoji} {t.label}</button>))}</div>
+                <div className="flex gap-1.5">{TYPES.map((t) => (<button key={t.key} type="button" onClick={() => setBsType(t.key)} className={`rounded-full border px-3 py-1 text-xs ${bsType === t.key ? 'border-brand-500 bg-brand-100 text-brand-800' : 'border-sand-200 bg-white text-sand-600 hover:bg-brand-50'}`}>{t.emoji} {t.label} <span className="text-sand-400">{t.len}</span></button>))}</div>
               </div>
               <div><label className="label text-xs">幾個</label><select className="input text-sm" value={bsCount} onChange={(e) => setBsCount(Number(e.target.value))}>{[3, 4, 5, 6].map((n) => <option key={n} value={n}>{n}</option>)}</select></div>
               <div className="flex-1 min-w-[180px]"><label className="label text-xs">方向/關鍵字(選填)</label><input className="input text-sm" value={bsKeyword} onChange={(e) => setBsKeyword(e.target.value)} placeholder={bsCulture ? '例:潑水節、路邊小吃、搭 BTS' : '例:海芙音波、通羅咖啡廳'} /></div>
@@ -614,7 +614,7 @@ function PostPageInner() {
                   <div className="space-y-2 border-t border-sand-100 p-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <select className="input w-auto py-1.5 text-xs" value={t.type} onChange={(e) => updateTopic(t.id, { type: e.target.value })}>
-                        {TYPES.map((ty) => <option key={ty.key} value={ty.key}>{ty.emoji} {ty.label}</option>)}
+                        {TYPES.map((ty) => <option key={ty.key} value={ty.key}>{ty.emoji} {ty.label}({ty.len})</option>)}
                       </select>
                       <input className="input flex-1 min-w-[140px] text-sm" value={t.name} placeholder="主題名稱(≤10字)" onChange={(e) => updateTopic(t.id, { name: e.target.value })} />
                       <label className="flex items-center gap-1 text-[11px] text-sand-500"><input type="checkbox" checked={!!t.culture} onChange={(e) => updateTopic(t.id, { culture: e.target.checked })} className="size-3.5 rounded border-sand-300 text-brand-600" />🇹🇭 純文化</label>
