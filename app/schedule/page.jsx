@@ -396,7 +396,7 @@ function MonthlyCalendar({ qItems, topics, weatherDaily }) {
         <div className="flex flex-wrap items-center gap-2 text-[10px] text-sand-500">
           <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-emerald-400" />已發</span>
           <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm bg-gold-400" />待發</span>
-          <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm border border-dashed border-sand-400" />預定</span>
+          <span className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-sm border border-dashed border-sand-400" />待補(還沒有文章)</span>
         </div>
       </div>
       <div className="overflow-x-auto">
@@ -419,6 +419,9 @@ function MonthlyCalendar({ qItems, topics, weatherDaily }) {
                         <>
                           <span className="text-sand-700">{hhmm(it.scheduledTs)} {it.topicName || '—'}</span>
                           <span className="ml-0.5 text-sand-400">{TYPE_LABEL[it.type] || ''}</span>
+                          {it.status === 'posted' && it.postedTs && Math.abs(it.postedTs - it.scheduledTs) > 10 * 60000 && (
+                            <span className="ml-0.5 text-red-500" title={`原排 ${hhmm(it.scheduledTs)},實際發出 ${new Date(it.postedTs).toLocaleString('zh-TW')}`}>實發{new Date(it.postedTs).getDate() !== new Date(it.scheduledTs).getDate() ? '隔日' : ''}{hhmm(it.postedTs)}</span>
+                          )}
                         </>
                       );
                       const cls = `block rounded border-l-2 bg-sand-50 px-1 py-0.5 text-[9px] leading-tight ${statusChip(it)}`;
@@ -430,7 +433,7 @@ function MonthlyCalendar({ qItems, topics, weatherDaily }) {
                       const inner = (
                         <>
                           <span className="text-sand-500">{p.time} {p.topic?.name || '—'}</span>
-                          <span className="ml-0.5 text-sand-300">{TYPE_LABEL[p.topic?.type] || ''}</span>
+                          <span className="ml-0.5 rounded bg-gold-100 px-0.5 font-medium text-gold-700">待補</span>
                         </>
                       );
                       const cls = `block rounded border-l-2 border-dashed bg-white px-1 py-0.5 text-[9px] leading-tight ${slotColor(p.topic?.type, p.topic?.name)}`;
@@ -445,7 +448,7 @@ function MonthlyCalendar({ qItems, topics, weatherDaily }) {
           </div>
         </div>
       </div>
-      <p className="text-[11px] text-sand-400">實心=實際佇列(已發/待發),虛線=未來每週預定(由主題時段投影,cron 到當天才會實際排入)。點任一則可開啟該主題設定(改提示詞、變數、每週時段)。</p>
+      <p className="text-[11px] text-sand-400">實心=實際佇列(已發/待發),虛線「待補」=這個時段還沒有文章(當天排程會自動產一篇,也可以先自己產好送排程)。紅字「實發」=實際發出時間跟原排時間差超過 10 分鐘。點任一則可開啟該主題設定(改提示詞、變數、每週時段)。</p>
     </div>
   );
 }
