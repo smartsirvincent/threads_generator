@@ -59,7 +59,7 @@ export default function SettingsPage() {
     <main className="space-y-6">
       <div className="card border-brand-200 bg-brand-50/40">
         <h1 className="font-display text-2xl font-semibold text-sand-900">⚙️ 連線設定</h1>
-        <p className="mt-2 text-sm text-sand-600">在這裡設定 Threads 連線。存到雲端後,系統會在效期剩 10 天內自動續期(需外部 cron 每小時打 <code>/api/cron/tick</code>),不必再進 Vercel 改設定。</p>
+        <p className="mt-2 text-sm text-sand-600">在這裡設定 Threads 連線。存到雲端後,系統會在效期剩 10 天內自動續期(排程每 15 分鐘會跑一次 <code>/api/cron/tick</code>,順便檢查),不必再進 Vercel 改設定。</p>
       </div>
 
       <div className="card space-y-3">

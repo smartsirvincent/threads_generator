@@ -22,5 +22,12 @@
     "app/api/cron/post-due/route.js": {
       "maxDuration": 300
     }
+  },
+  "schedules": {
+    "threads-tick": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/cron/tick",
+      "requestMethod": "GET"
+    }
   }
 }
