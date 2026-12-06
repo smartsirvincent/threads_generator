@@ -1,6 +1,6 @@
 name: threads-cron-tick
 
-# 外部 cron:每小時打一次 /api/cron/tick
+# 外部 cron:每 10 分鐘打一次 /api/cron/tick
 #   ① 發送到期的排程貼文  ② 每日自動產文(若開啟)  ③ Threads token 剩 <10 天自動續期
 # 跑在 GitHub 雲端,與本機開關機無關。也可到 Actions 分頁手動 Run workflow。
 #
@@ -10,7 +10,7 @@ name: threads-cron-tick
 
 on:
   schedule:
-    - cron: '0 * * * *'   # 每小時整點(UTC)
+    - cron: '7,17,27,37,47,57 * * * *'   # 每 10 分鐘,避開整點(GitHub 整點最塞,實測「每小時」平均 9.5 小時才跑一次,積壓的貼文會一次全發)
   workflow_dispatch: {}    # 允許手動觸發
 
 concurrency:
