@@ -1,5 +1,5 @@
 // 綜合 cron:①發送到期的排程貼文 ②若開啟「每日自動產文」且今日未產,依近期成效最佳主題產 1 篇並排入佇列
-// 外部 cron 每 10 分鐘打這裡(GET);前端也可 POST 手動觸發。一輪只發 1 則,避免多篇擠在同一分鐘。
+// 排程每 10~15 分鐘打這裡(GET);前端也可 POST 手動觸發。一輪只發 1 則,避免多篇擠在同一分鐘。
 import { NextResponse } from 'next/server';
 import {
   getThreadsCreds, publishThreads, appendPostLog, readPostLog,
@@ -52,6 +52,7 @@ function weeklyTreatmentContext(topic, products, seed) {
 }
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';   // 每次呼叫都要真的執行,不能被當成靜態結果快取
 
 // 排程時間一律用台北時區計算(Vercel 伺服器跑 UTC,直接用 getHours/setHours 會差 8 小時)
 const TZ_MIN = 8 * 60;
@@ -70,13 +71,31 @@ const POST_SPACING_MS = 70000;
 // 函式上限 300 秒:產文最多用到 150 秒,超過就留給下一輪接著做;發文要在 240 秒前收尾
 const MATERIALIZE_BUDGET_MS = 150000;
 const RUN_BUDGET_MS = 240000;
+// 天氣文、每日自動產文都要先產文(幾十秒),這一輪已經跑超過這麼久就留給下一輪,免得撞到 300 秒上限被中斷
+const GENERATE_START_BUDGET_MS = 200000;
 const LOCK_TTL_MS = 6 * 60000;
+// 兩輪幾乎同時啟動(排程服務偶爾會重送,或兩個排程來源剛好撞在一起)時,兩邊都會先看到「沒上鎖」。
+// 所以寫下自己的編號後等幾秒再讀一次:鎖上還是自己的編號才繼續,否則讓給對方。
+const LOCK_SETTLE_MS = 4000;
+// 發文前會先在那一則記下「正要發」(同樣寫完等一下再確認是自己的)。
+// 超過 ATTEMPT_STALE_MS 還停在「正要發」,代表上次發完沒把結果存回來。
+const CLAIM_SETTLE_MS = 2500;
+const ATTEMPT_STALE_MS = 10 * 60000;
+const STUCK_MSG = '上次發送後結果沒存成功,這則可能已經發出去了。請先到 Threads 確認,沒發出再按「立即發送」。';
+// 佇列筆數突然比上一次少一大半時,隔這麼久再讀一次確認
+const SHRINK_RECHECK_MS = 3000;
+// 發完存結果:最多試幾次、每次多等一點
+const WRITEBACK_TRIES = 6;
+const WRITEBACK_BACKOFF_MS = 1500;
+// 每日自動產文:一天一篇,固定在差不多同一個時間
+const AUTO_EVERY_MS = 24 * 3600 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const errText = (e) => String(e?.message || e).slice(0, 200);
 // 設定一律「重讀 → 只改指定欄位 → 寫回」,不拿幾分鐘前讀到的舊內容整份蓋回去
 async function patchSettings(patch) { const cur = await readSettings(); await writeSettings({ ...cur, ...patch }); }
-// 到期待發的,最早排的在前
+// 到期待發的,最早排的在前。已經記了「正要發」的不算:那一則可能已經發出去了,不能再發一次
 const dueOf = (items, now) => items
-  .filter((x) => x.status === 'pending' && (x.scheduledTs || 0) <= now)
+  .filter((x) => x.status === 'pending' && !x.attemptTs && (x.scheduledTs || 0) <= now)
   .sort((a, b) => (a.scheduledTs || 0) - (b.scheduledTs || 0));
 
 async function insightsEngagement(mediaId, token) {
@@ -120,20 +139,90 @@ async function run() {
   const s0 = await readSettings();
   if (t0 - (s0.tickLockTs || 0) < LOCK_TTL_MS) return { ...out, skipped: '上一輪還在跑' };
   const sinceLast = t0 - (s0.lastTickTs || 0);
-  await writeSettings({ ...s0, tickLockTs: t0 });
+  const runId = `${t0}-${Math.random().toString(36).slice(2, 10)}`;
+  await writeSettings({ ...s0, tickLockTs: t0, tickLockId: runId });
+  // 等一下再確認鎖還是自己的(同時啟動的另一輪會把編號蓋掉,後寫的那一輪留下)
+  await sleep(LOCK_SETTLE_MS);
+  const s1 = await readSettings();
+  if (s1.tickLockId !== runId) return { ...out, skipped: '另一輪同時啟動,這一輪讓出' };
+  // queueCount:上一輪結束時佇列有幾筆,這一輪拿來比對「筆數有沒有突然少一大半」
+  const ctx = { t0, sinceLast, runId, queueCount: Number(s1.queueCount) || 0, queueCountKnown: false };
   try {
-    return await runLocked(t0, sinceLast, out);
+    return await runLocked(ctx, out);
   } finally {
-    try { await patchSettings({ tickLockTs: 0, lastTickTs: t0 }); } catch (_) {}
+    try { await patchSettings({ tickLockTs: 0, lastTickTs: t0, ...(ctx.queueCountKnown ? { queueCount: ctx.queueCount } : {}) }); } catch (_) {}
   }
 }
 
-async function runLocked(t0, sinceLast, out) {
+async function runLocked(ctx, out) {
+  const { t0, sinceLast, runId } = ctx;
   // ⓪ token 自動續期(剩 <10 天就換新的,永不因過期而斷)
-  try { out.tokenRefresh = await maybeRefreshThreadsToken(); } catch (e) { out.tokenRefresh = { refreshed: false, error: String(e.message).slice(0, 200) }; }
+  try { out.tokenRefresh = await maybeRefreshThreadsToken(); } catch (e) { out.tokenRefresh = { refreshed: false, error: errText(e) }; }
 
   const { token, ok } = await getThreadsCreds();
   if (!ok) return { ...out, error: 'Threads 未設定' };
+
+  // ── 這一輪讀寫佇列都走下面這幾個 ──
+  // 佇列是「讀整份 → 改 → 整份寫回」,所以最怕讀到的不是真正的內容(例如突然變成空的)還照樣寫回去。
+  // 防法:筆數比上一次看到的少一大半(使用者一次清掉很多,或讀取有問題)就多讀兩次確認;
+  // 還是一樣的話這一輪不碰佇列,把新的筆數記下來,下一輪再讀到同樣的才當真。
+  let lastQueue = null; let queueFresh = false; let queueBlocked = '';
+  const noteQueue = (items) => { ctx.queueCount = items.length; ctx.queueCountKnown = true; lastQueue = items; queueFresh = true; };
+  const readQ = async () => {
+    if (queueBlocked) throw new Error(queueBlocked);
+    const shrunk = (q) => ctx.queueCount >= 20 && q.length < ctx.queueCount / 2;
+    let q = await readQueue();
+    for (let k = 0; k < 2 && shrunk(q); k++) { await sleep(SHRINK_RECHECK_MS); q = await readQueue(); }
+    if (shrunk(q)) {
+      queueBlocked = `佇列從 ${ctx.queueCount} 筆變成 ${q.length} 筆,這一輪先不動它,下一輪確認後再繼續`;
+      out.queueShrink = { from: ctx.queueCount, to: q.length };
+      ctx.queueCount = q.length; ctx.queueCountKnown = true;
+      throw new Error(queueBlocked);
+    }
+    noteQueue(q);
+    return q;
+  };
+  const writeQ = async (items) => { queueFresh = false; await writeQueue(items); noteQueue(items); };
+  // 讀佇列,順便收拾「記了正要發、卻一直沒有結果」的:多半是發出去了、結果沒存成功。
+  // 不自動重發(同一篇會發兩次),改標成失敗並寫明原因,讓人到 Threads 確認後再決定。
+  const readDue = async () => {
+    const q = await readQ();
+    const nowTs = Date.now();
+    const isStuck = (x) => x.status === 'pending' && x.attemptTs && nowTs - x.attemptTs > ATTEMPT_STALE_MS;
+    const n = q.filter(isStuck).length;
+    if (!n) return q;
+    const fixed = q.map((x) => (isStuck(x) ? { ...x, status: 'failed', attemptTs: 0, attemptId: '', error: STUCK_MSG } : x));
+    await writeQ(fixed);
+    out.stuck = (out.stuck || 0) + n;
+    return fixed;
+  };
+  // 拿掉自己記的「正要發」(確定這一輪不會發它的時候用)
+  const releaseClaim = async (id) => {
+    const q = await readQueue();
+    const cur = q.find((x) => x.id === id);
+    if (!cur || cur.status !== 'pending' || cur.attemptId !== runId) return;
+    await writeQueue(q.map((x) => (x.id === id ? { ...x, attemptTs: 0, attemptId: '' } : x)));
+    queueFresh = false;
+  };
+  // 挑最早到期的一則 → 記「正要發」並存好 → 等一下讀回來,記號還是自己的才回傳(之後才真的發)。
+  // 這幾步有任何一步沒成功就不發:寧可晚一輪,也不要發出去了卻沒紀錄、下一輪又發一次。
+  const claimNext = async () => {
+    const q = await readDue();
+    const it = dueOf(q, Date.now())[0];
+    if (!it) return null;
+    try {
+      await writeQ(q.map((x) => (x.id === it.id ? { ...x, attemptTs: Date.now(), attemptId: runId } : x)));
+      await sleep(CLAIM_SETTLE_MS);
+      const back = (await readQ()).find((x) => x.id === it.id);
+      // 被同時跑的另一輪搶先,或這幾秒內被使用者改掉、刪掉了 → 這一輪不發
+      if (!back || back.status !== 'pending' || back.attemptId !== runId) { out.claimLost = true; return null; }
+      return back;
+    } catch (e) {
+      // 記號可能其實寫進去了(只是回應沒收到)。這一輪確定不發它,把記號拿掉,免得它卡著被當成「可能已發出」
+      try { await releaseClaim(it.id); } catch (_) {}
+      throw e;
+    }
+  };
 
   // ⓪-2 每週排程 → 今天的時段materialize成佇列(每天一次)。排程設在各「主題」上(topic.schedule)。
   try {
@@ -144,7 +233,7 @@ async function runLocked(t0, sinceLast, out) {
       const dow = today.getUTCDay();
       const topics = await readTopics();
       // 今天佇列裡已經有的(含手動送排程、已發),用來避免同一主題同一天重複
-      const existing = await readQueue();
+      const existing = await readQ();
       const dayStart = tzTs(today, 0, 0);
       const dayEnd = dayStart + 86400000;
       const sameDay = existing.filter((x) => (x.scheduledTs || 0) >= dayStart && (x.scheduledTs || 0) < dayEnd);
@@ -184,14 +273,14 @@ async function runLocked(t0, sinceLast, out) {
             const text = await writePost({ type: topic.type, topicName: topic.name, prompt: topic.prompt, brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, variant: dow + seed, treatmentContext: tc, culture: !!topic.culture, varLabel: combo.label, variableValue: combo.value });
             if (text) {
               // 產完才重讀佇列、只加這一則:產文那十幾秒內使用者新排的,不會被舊資料蓋掉
-              const latest = await readQueue();
+              const latest = await readQ();
               if (!latest.some((x) => x.id === id)) {
                 latest.push({ id, text, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs, status: 'pending', mediaId: '', permalink: '', error: '', auto: true });
-                await writeQueue(latest);
+                await writeQ(latest);
                 made++;
               }
             }
-          } catch (e) { unfinished = true; out.weeklyError = String(e.message).slice(0, 200); }
+          } catch (e) { unfinished = true; out.weeklyError = errText(e); }
           seed++;
         }
       }
@@ -200,7 +289,7 @@ async function runLocked(t0, sinceLast, out) {
       out.weeklyMaterialized = made;
       if (unfinished) out.weeklyUnfinished = true;
     }
-  } catch (e) { out.weeklyError = String(e.message).slice(0, 200); }
+  } catch (e) { out.weeklyError = errText(e); out.weeklyUnfinished = true; }
 
   // ⓪-3 每日定時天氣提醒:到指定時間、當天未發 → 抓「當下天氣」產文並排入(當天發)
   try {
@@ -212,58 +301,74 @@ async function runLocked(t0, sinceLast, out) {
       const [hh, mm] = wd.time.split(':').map(Number);
       const dueMin = (hh || 0) * 60 + (mm || 0);
       const nowMin = today.getUTCHours() * 60 + today.getUTCMinutes();
-      if (s3.lastWeatherDate !== dateKey && nowMin >= dueMin) {
+      if (s3.lastWeatherDate !== dateKey && nowMin >= dueMin && Date.now() - t0 < GENERATE_START_BUDGET_MS) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
         const { text } = await makeWeatherPost({ brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic });
         if (text) {
-          const items0 = await readQueue();
+          const items0 = await readQ();
           if (!items0.some((x) => x.id === `wx-${dateKey}`)) {
             items0.push({ id: `wx-${dateKey}`, text, topicId: '', topicName: '天氣提醒', type: 'text', scheduledTs: Date.now(), status: 'pending', mediaId: '', permalink: '', error: '', auto: true });
-            await writeQueue(items0);
+            await writeQ(items0);
           }
         }
         await patchSettings({ lastWeatherDate: dateKey });
         out.weatherPosted = !!text;
       }
     }
-  } catch (e) { out.weatherError = String(e.message).slice(0, 200); }
+  } catch (e) { out.weatherError = errText(e); }
 
   // ① 發送到期:一則一則來。每則都重讀佇列再挑、發完只改那一則,不拿舊資料整份寫回
   const catchup = sinceLast > CATCHUP_AFTER_MS;
   const maxThisRun = catchup ? CATCHUP_MAX : 1;
   out.mode = catchup ? 'catchup' : 'normal';
   for (let n = 0; n < maxThisRun; n++) {
-    if (n > 0) {
-      if (!dueOf(await readQueue(), Date.now()).length) break;
-      if (Date.now() - t0 + POST_SPACING_MS > RUN_BUDGET_MS) break;
-      await sleep(POST_SPACING_MS);
-    }
-    const it = dueOf(await readQueue(), Date.now())[0];
+    let it;
+    try {
+      if (n > 0) {
+        if (!dueOf(await readDue(), Date.now()).length) break;
+        if (Date.now() - t0 + POST_SPACING_MS > RUN_BUDGET_MS) break;
+        await sleep(POST_SPACING_MS);
+      }
+      it = await claimNext();
+    } catch (e) { out.queueError = errText(e); break; }
     if (!it) break;
     let patch;
     try {
       const { mediaId, permalink } = await publishThreads(it.text, it.imageUrl || '');
-      patch = { status: 'posted', mediaId, permalink, postedTs: Date.now(), error: '' };
+      patch = { status: 'posted', mediaId, permalink, postedTs: Date.now(), error: '', attemptTs: 0, attemptId: '' };
       out.posted++;
-    } catch (e) { patch = { status: 'failed', error: String(e.message).slice(0, 200) }; out.failed++; }
-    // 狀態一定要寫回去:沒寫成功的話下一輪會把同一則再發一次,所以失敗就重試
-    for (let k = 0; k < 3; k++) {
+    } catch (e) { patch = { status: 'failed', error: errText(e), attemptTs: 0, attemptId: '' }; out.failed++; }
+    // 結果一定要存回去:讀最新的佇列、只改這一則。存不成就隔久一點再試。
+    // 全部試完還是存不成 → 那一則會停在「正要發」,下一輪不會重發,10 分鐘後改標成失敗請人確認。
+    let saved = false;
+    for (let k = 0; k < WRITEBACK_TRIES && !saved; k++) {
       try {
         const latest = await readQueue();
-        await writeQueue(latest.map((x) => (x.id === it.id ? { ...x, ...patch } : x)));
-        break;
-      } catch (e) { out.queueWriteError = String(e.message).slice(0, 200); await sleep(1500); }
+        // 讀到的清單裡沒有這一則:可能剛被刪掉,也可能這次讀取有問題。這時候不能寫(會把別的資料蓋掉)
+        if (!latest.some((x) => x.id === it.id)) throw new Error('存結果時在佇列裡找不到這一則');
+        const next = latest.map((x) => (x.id === it.id ? { ...x, ...patch } : x));
+        queueFresh = false;
+        await writeQueue(next);
+        noteQueue(next);
+        saved = true;
+      } catch (e) {
+        out.queueWriteError = errText(e);
+        if (k < WRITEBACK_TRIES - 1) await sleep(WRITEBACK_BACKOFF_MS * (k + 1));
+      }
     }
+    if (saved) delete out.queueWriteError;
     if (patch.status === 'posted') {
-      try { await appendPostLog({ ts: patch.postedTs, mediaId: patch.mediaId, permalink: patch.permalink, topicId: it.topicId, topicName: it.topicName, type: it.type, textPreview: (it.text || '').slice(0, 60) }); } catch (_) {}
+      try { await appendPostLog({ ts: patch.postedTs, mediaId: patch.mediaId, permalink: patch.permalink, topicId: it.topicId, topicName: it.topicName, type: it.type, textPreview: (it.text || '').slice(0, 60) }); } catch (e) { out.logError = errText(e); }
     }
+    if (!saved) break;   // 佇列現在存不進去,這一輪就不要再發下一則了
   }
 
-  // ② 每日自動產文
-  const now = Date.now();
-  const s = await readSettings();
-  if (s.dailyAuto && (now - (s.lastAutoTs || 0)) >= 20 * 3600 * 1000 && now - t0 < RUN_BUDGET_MS) {
-    try {
+  // ② 每日自動產文(一天一篇)
+  try {
+    const now = Date.now();
+    const s = await readSettings();
+    const prev = Number(s.lastAutoTs) || 0;
+    if (s.dailyAuto && now - prev >= AUTO_EVERY_MS && now - t0 < GENERATE_START_BUDGET_MS) {
       const topics = await readTopics();
       const topic = await pickTopic(topics, token);
       if (topic) {
@@ -271,17 +376,21 @@ async function runLocked(t0, sinceLast, out) {
         const combo = crossCombo(activeDimsOf(topic), Math.floor(now / 86400000));
         const text = await writePost({ type: topic.type, topicName: topic.name, prompt: topic.prompt, brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, culture: !!topic.culture, varLabel: combo.label, variableValue: combo.value });
         if (text) {
-          const q = await readQueue();
-          q.push({ id: `auto-${now}`, text, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now, status: 'pending', mediaId: '', permalink: '', error: '', auto: true });
-          await writeQueue(q);
-          await patchSettings({ lastAutoTs: now });
+          // 先記「這一天產過了」再排進佇列。順序反過來的話,佇列寫好、這一步卻沒存成,下一輪會再產一篇。
+          // 記的時間對齊上一次(往後推整數個 24 小時),每天就固定在差不多同一個時間產,不會一天比一天晚。
+          await patchSettings({ lastAutoTs: prev ? now - ((now - prev) % AUTO_EVERY_MS) : now });
+          const q = await readQ();
+          await writeQ([...q, { id: `auto-${now}`, text, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now, status: 'pending', mediaId: '', permalink: '', error: '', auto: true }]);
           out.autoGenerated = true; out.autoTopic = topic.name;
         }
       }
-    } catch (e) { out.autoError = String(e.message).slice(0, 200); }
-  }
+    }
+  } catch (e) { out.autoError = errText(e); }
 
-  out.remaining = (await readQueue()).filter((x) => x.status === 'pending').length;
+  try {
+    const q = queueFresh && lastQueue ? lastQueue : await readQ();
+    out.remaining = q.filter((x) => x.status === 'pending').length;
+  } catch (_) { out.remaining = null; }
   return out;
 }
 

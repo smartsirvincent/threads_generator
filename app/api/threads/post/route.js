@@ -17,8 +17,11 @@ export async function POST(req) {
     }
     const { text, topicId = '', topicName = '', type = '', imageUrl = '' } = await req.json();
     const { mediaId, permalink } = await publishThreads(text, imageUrl);
-    await appendPostLog({ ts: Date.now(), mediaId, permalink, topicId, topicName, type, textPreview: (text || '').slice(0, 60) });
-    return NextResponse.json({ ok: true, id: mediaId, permalink });
+    // 已經發出去了。紀錄沒寫成功也照樣回報成功,不然畫面顯示失敗、使用者再按一次,同一篇就發兩次。
+    let logError = '';
+    try { await appendPostLog({ ts: Date.now(), mediaId, permalink, topicId, topicName, type, textPreview: (text || '').slice(0, 60) }); }
+    catch (e) { logError = String(e.message).slice(0, 200); }
+    return NextResponse.json({ ok: true, id: mediaId, permalink, ...(logError ? { logError } : {}) });
   } catch (e) {
     return NextResponse.json({ error: e.message }, { status: 500 });
   }

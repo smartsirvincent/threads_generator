@@ -141,7 +141,7 @@ function SchedulePageInner() {
       const r = await fetch('/api/queue', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'postNow', id: it.id }) });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-      setQMsg('✓ 已發送 1 則'); loadQueue();
+      setQMsg(d.warning ? '⚠ ' + d.warning : '✓ 已發送 1 則'); loadQueue();
     } catch (e) { setError('發送失敗:' + e.message); } finally { setSendingId(''); }
   }
   async function reviewPrices() {

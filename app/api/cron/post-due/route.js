@@ -1,48 +1,11 @@
-// 到點自動發文:Vercel Cron 定時打這裡,把佇列中「到期且待發」的貼文發到 Threads。
-// 也可由前端「立即檢查發送」手動觸發。
+// 舊的到點發文端點,已停用。
+// 它一次會發好幾則、也不看「正要發」的記號,跟現在的排程(/api/cron/tick)同時跑會把同一篇發兩次。
+// 排程一律走 /api/cron/tick;這裡只留一個說明,免得舊的呼叫端拿到 404 不知道為什麼。
 import { NextResponse } from 'next/server';
-import { threadsCreds, publishThreads, appendPostLog, readQueue, writeQueue } from '@/lib/threads.js';
 
 export const runtime = 'nodejs';
-export const maxDuration = 300;
 
-const MAX_PER_RUN = 8; // 單次最多發幾則(留餘裕避免逾時)
+const gone = () => NextResponse.json({ error: '這個端點已停用,請改用 /api/cron/tick' }, { status: 410 });
 
-async function run() {
-  if (!threadsCreds().ok) return { error: 'Threads 未設定', posted: 0 };
-  const items = await readQueue();
-  const now = Date.now();
-  const due = items.filter((x) => x.status === 'pending' && (x.scheduledTs || 0) <= now).slice(0, MAX_PER_RUN);
-  let posted = 0, failed = 0;
-  for (const it of due) {
-    try {
-      const { mediaId, permalink } = await publishThreads(it.text, it.imageUrl || "");
-      it.status = 'posted'; it.mediaId = mediaId; it.permalink = permalink; it.postedTs = Date.now();
-      await appendPostLog({ ts: it.postedTs, mediaId, permalink, topicId: it.topicId, topicName: it.topicName, type: it.type, textPreview: (it.text || '').slice(0, 60) });
-      posted++;
-    } catch (e) {
-      it.status = 'failed'; it.error = String(e.message).slice(0, 200);
-      failed++;
-    }
-  }
-  if (due.length > 0) await writeQueue(items);
-  const remaining = items.filter((x) => x.status === 'pending').length;
-  return { posted, failed, remaining };
-}
-
-export async function GET(req) {
-  // 若有設 CRON_SECRET,Vercel Cron 會帶 Authorization: Bearer <secret>;沒設則放行
-  const secret = process.env.CRON_SECRET;
-  if (secret) {
-    const auth = req.headers.get('authorization') || '';
-    if (auth !== `Bearer ${secret}`) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  }
-  try { return NextResponse.json(await run()); }
-  catch (e) { return NextResponse.json({ error: e.message }, { status: 500 }); }
-}
-
-export async function POST() {
-  // 手動觸發(前端「立即檢查發送」)
-  try { return NextResponse.json(await run()); }
-  catch (e) { return NextResponse.json({ error: e.message }, { status: 500 }); }
-}
+export async function GET() { return gone(); }
+export async function POST() { return gone(); }

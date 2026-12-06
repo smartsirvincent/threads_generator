@@ -5,9 +5,27 @@ import { hasCloudinary } from '@/lib/cloudinary.js';
 import { tzParts, validSlots, occupiedSet, isOnSlot, nextFreeSlot, slotKey } from '@/lib/slots.js';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 const newId = () => `q-${Date.now()}-${Math.round(Math.random() * 1e6)}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 發文前會先在那一則記「正要發」(attemptTs)。這段時間內不讓同一則再被發一次;跟排程(cron/tick)用同一個欄位。
+const ATTEMPT_FRESH_MS = 10 * 60000;
+
+// 把發送結果存回佇列:讀最新的、只改這一則,存不成就再試。試完還是不行就丟錯。
+async function saveResult(id, patch) {
+  let lastErr;
+  for (let k = 0; k < 3; k++) {
+    try {
+      const latest = await readQueue();
+      // 讀到的清單裡沒有這一則就不能寫(可能是這次讀取有問題,整份寫回去會把別的資料蓋掉)
+      if (!latest.some((x) => x.id === id)) throw new Error('存結果時在佇列裡找不到這一則');
+      await writeQueue(latest.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+      return;
+    } catch (e) { lastErr = e; if (k < 2) await sleep(1000 * (k + 1)); }
+  }
+  throw lastErr;
+}
 
 // 屬於某主題的貼文,只能排在該主題設定的指定時段
 async function rejectOffSlot(add, topics) {
@@ -125,17 +143,32 @@ export async function POST(req) {
       const it = items.find((x) => x.id === body.id);
       if (!it) return NextResponse.json({ error: '找不到該貼文' }, { status: 404 });
       if (it.status === 'posted') return NextResponse.json({ ok: true, already: true });
+      // 排程(或另一次點擊)剛記了「正要發」→ 不要同時再發一次
+      if (it.attemptTs && Date.now() - it.attemptTs < ATTEMPT_FRESH_MS) {
+        return NextResponse.json({ error: '這一則正在發送中。過一兩分鐘重新整理看結果,先不要重複發送。' }, { status: 409 });
+      }
+      // 先記「正要發」並存好,再發。萬一發出去了、結果卻沒存成,排程看到這個記號就不會把它再發一次。
+      // 這一步沒存成功就直接回錯(還沒發,可以放心重試)。
+      const attemptId = `now-${Date.now()}-${Math.round(Math.random() * 1e6)}`;
+      await writeQueue(items.map((x) => (x.id === it.id ? { ...x, status: 'pending', attemptTs: Date.now(), attemptId } : x)));
+      let sent;
       try {
-        const { mediaId, permalink } = await publishThreads(it.text, it.imageUrl || '');
-        it.status = 'posted'; it.mediaId = mediaId; it.permalink = permalink; it.postedTs = Date.now(); it.error = '';
-        await appendPostLog({ ts: it.postedTs, mediaId, permalink, topicId: it.topicId, topicName: it.topicName, type: it.type, textPreview: (it.text || '').slice(0, 60) });
-        await writeQueue(items);
-        return NextResponse.json({ ok: true, permalink });
+        sent = await publishThreads(it.text, it.imageUrl || '');
       } catch (e) {
-        it.status = 'failed'; it.error = String(e.message).slice(0, 200);
-        await writeQueue(items);
+        // 沒發出去:記成失敗、拿掉記號
+        try { await saveResult(it.id, { status: 'failed', error: String(e.message).slice(0, 200), attemptTs: 0, attemptId: '' }); } catch (_) {}
         return NextResponse.json({ error: e.message }, { status: 500 });
       }
+      // 到這裡已經發出去了。後面存結果、記紀錄就算失敗,也不能回報成「發送失敗」:使用者會再按一次,同一篇就發兩次。
+      const postedTs = Date.now();
+      let saveErr = '';
+      try { await saveResult(it.id, { status: 'posted', mediaId: sent.mediaId, permalink: sent.permalink, postedTs, error: '', attemptTs: 0, attemptId: '' }); }
+      catch (e) { saveErr = String(e.message).slice(0, 200); }
+      try { await appendPostLog({ ts: postedTs, mediaId: sent.mediaId, permalink: sent.permalink, topicId: it.topicId, topicName: it.topicName, type: it.type, textPreview: (it.text || '').slice(0, 60) }); } catch (_) {}
+      if (saveErr) {
+        return NextResponse.json({ ok: true, permalink: sent.permalink, warning: '已經發到 Threads 了,但這則的狀態沒存成功。清單上它暫時還是「待發」,請不要再按一次;到 Threads 確認有這篇之後,把清單上這則刪掉就好。' });
+      }
+      return NextResponse.json({ ok: true, permalink: sent.permalink });
     }
     // 全盤檢查並重排:①不在指定時段的 ②同主題同時段撞在一起的 → 往後排到最近的空時段
     // body.dry = true 只回報不寫入
