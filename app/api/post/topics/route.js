@@ -2,6 +2,9 @@
 import { NextResponse } from 'next/server';
 import { callJSON } from '@/lib/llm.js';
 import { clinicContextText } from '@/lib/verticals.js';
+import { openProductsRule } from '@/lib/copy-rules.js';
+import { makeProductCheck } from '@/lib/open-products.js';
+import { readProducts } from '@/lib/threads.js';
 
 export const runtime = 'nodejs';
 export const maxDuration = 120;
@@ -55,16 +58,21 @@ ${keyword ? `**參考關鍵字/方向**: ${keyword}` : ''}
 ${clinicText ? `**診所資訊**:\n${clinicText}` : ''}
 
 請發想 ${n} 個「${t}」型別的主題,每個附提示詞。直接回 JSON。`;
-    const parsed = await callJSON({ system: culture ? CULTURE_SYSTEM : SYSTEM, user, maxTokens: 8000 });
-    const topics = (Array.isArray(parsed.topics) ? parsed.topics : [])
-      .filter((x) => x && x.name)
+    const products = await readProducts();
+    const check = makeProductCheck(products);
+    const parsed = await callJSON({ system: `${culture ? CULTURE_SYSTEM : SYSTEM}\n\n${openProductsRule(products)}\n- 主題名稱、提示詞、每一個變數值都要守這條規則。`, user, maxTokens: 8000 });
+    const all = (Array.isArray(parsed.topics) ? parsed.topics : []).filter((x) => x && x.name);
+    // 主題名稱或提示詞提到沒開放的療程就不給選;變數值裡有的,只拿掉那幾個值
+    const usable = all.filter((x) => !check(`${x.name}\n${x.prompt || ''}`).length);
+    if (all.length && !usable.length) return NextResponse.json({ error: 'AI 這次想的主題都提到沒開放的療程,已經全部拿掉。請再按一次。' }, { status: 502 });
+    const topics = usable
       .map((x) => {
         const varOptions = Array.isArray(x.varOptions) ? x.varOptions.filter((o) => o && o.label).slice(0, 3).map((o) => ({
           label: String(o.label).slice(0, 20),
-          values: Array.isArray(o.values) ? o.values.filter(Boolean).map((v) => String(v).slice(0, 40)).slice(0, 20) : [],
-        })) : [];
+          values: Array.isArray(o.values) ? o.values.filter(Boolean).map((v) => String(v).slice(0, 40)).filter((v) => !check(v).length).slice(0, 20) : [],
+        })).filter((o) => o.values.length) : [];
         // 相容舊格式:若只給 varLabel/variables 也收
-        if (!varOptions.length && (x.varLabel || x.variables)) varOptions.push({ label: String(x.varLabel || '').slice(0, 20), values: Array.isArray(x.variables) ? x.variables.map((v) => String(v).slice(0, 40)).slice(0, 20) : [] });
+        if (!varOptions.length && (x.varLabel || x.variables)) varOptions.push({ label: String(x.varLabel || '').slice(0, 20), values: Array.isArray(x.variables) ? x.variables.map((v) => String(v).slice(0, 40)).filter((v) => !check(v).length).slice(0, 20) : [] });
         const first = varOptions[0] || { label: '', values: [] };
         return {
           type: t, name: String(x.name).replace(/\s+/g, '').slice(0, 10),
@@ -73,7 +81,7 @@ ${clinicText ? `**診所資訊**:\n${clinicText}` : ''}
           varLabel: first.label, variables: first.values, // 預設用第一個維度
         };
       });
-    return NextResponse.json({ topics });
+    return NextResponse.json({ topics, dropped: all.length - usable.length });
   } catch (e) {
     return NextResponse.json({ error: e.message }, { status: 500 });
   }

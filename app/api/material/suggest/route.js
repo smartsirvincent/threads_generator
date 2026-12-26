@@ -4,10 +4,12 @@ import { NextResponse } from 'next/server';
 import Anthropic from '@anthropic-ai/sdk';
 import { callJSON } from '@/lib/llm.js';
 import { isMedical, clinicContextText } from '@/lib/verticals.js';
-import { COUPON_RULE } from '@/lib/copy-rules.js';
+import { COUPON_RULE, openProductsRule, blockedRewriteNote } from '@/lib/copy-rules.js';
+import { makeProductCheck, BlockedProductError } from '@/lib/open-products.js';
+import { readProducts } from '@/lib/threads.js';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 120;   // 提到沒開放的療程會重寫,最多寫三版
 
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 
@@ -186,16 +188,29 @@ ${medical && promo ? '\n**素材類型**: 促銷型(要催單、帶價格/優惠
 
 請出 3 個差異化標題 + 1 個副標 + 短版圖中文案 + 長版圖中文案 + 完整貼文文案。直接回 JSON,不要任何前後說明。`;
 
+  // 醫美:只能提有開放的療程(跟貼文同一套規則與檢查)
+  const products = medical ? await readProducts() : null;
+  const check = products ? makeProductCheck(products) : () => [];
+  const closed = check(product.name);
+  if (closed.length) throw new BlockedProductError(closed);
   const system = medical
-    ? (promo ? SUGGEST_SYSTEM_MEDICAL_PROMO : SUGGEST_SYSTEM_MEDICAL)
+    ? `${promo ? SUGGEST_SYSTEM_MEDICAL_PROMO : SUGGEST_SYSTEM_MEDICAL}\n\n${openProductsRule(products)}`
     : SUGGEST_SYSTEM;
-  const parsed = await callJSON({
-    system, user, maxTokens: 4000,
-  });
-  if (!Array.isArray(parsed.titles) || parsed.titles.length < 1) {
-    throw new Error('LLM 回傳格式錯誤:缺少 titles 陣列');
+  let note = '';
+  for (let version = 1; ; version++) {
+    const parsed = await callJSON({
+      system, user: user + note, maxTokens: 4000,
+    });
+    if (!Array.isArray(parsed.titles) || parsed.titles.length < 1) {
+      throw new Error('LLM 回傳格式錯誤:缺少 titles 陣列');
+    }
+    // copy 是會單獨發到 Threads 的那段,自己也要合格;其他是放進圖裡的字
+    const inCopy = check(parsed.copy);
+    const hits = inCopy.length ? inCopy : check([product.name, ...parsed.titles, parsed.subtitle, parsed.copy_short, parsed.copy_long].join('\n'));
+    if (!hits.length) return parsed;
+    if (version === 3) throw new BlockedProductError(hits, parsed.copy);
+    note = `\n\n${blockedRewriteNote(hits)}`;
   }
-  return parsed;
 }
 
 export async function POST(req) {
@@ -259,6 +274,6 @@ export async function POST(req) {
       composition_error: visionResult.composition_error || '',
     });
   } catch (e) {
-    return NextResponse.json({ error: e.message }, { status: 500 });
+    return NextResponse.json({ error: e.message, blocked: e.blocked }, { status: e.blocked ? 422 : 500 });
   }
 }

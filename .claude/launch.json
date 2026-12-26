@@ -6,6 +6,18 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev"],
       "port": 3000
+    },
+    {
+      "name": "tg-safe-test",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/dev-safe.mjs", "3491"],
+      "port": 3491
+    },
+    {
+      "name": "tg-safe-test-nosecrets",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["scripts/dev-safe.mjs", "3492", "--no-secrets"],
+      "port": 3492
     }
   ]
 }

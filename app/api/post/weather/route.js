@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { makeWeatherPost } from '@/lib/weather.js';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 120;   // 提到沒開放的療程會重寫,最多寫三版
 
 export async function POST(req) {
   try {
@@ -12,6 +12,6 @@ export async function POST(req) {
     const r = await makeWeatherPost({ brand, brand_persona, audience, clinic });
     return NextResponse.json(r);
   } catch (e) {
-    return NextResponse.json({ error: e.message }, { status: 500 });
+    return NextResponse.json({ error: e.message, blocked: e.blocked }, { status: e.blocked ? 422 : 500 });
   }
 }

@@ -63,15 +63,14 @@ export default function BrandPage() {
     <main className="space-y-6">
       <div className="card border-brand-200 bg-brand-50/50">
         <h1 className="flex items-center gap-2 text-2xl font-display font-semibold text-sand-900">
-          🏷 品牌資訊輸入
+          🏷 品牌與療程
         </h1>
         <p className="mt-2 text-sm text-sand-600">
-          這裡專門編輯品牌與 SKU 資料。改完<strong className="text-brand-700">記得按頂部「☁️ 雲端」→「存雲端」</strong>。
-          存好後，去文字貼文 / 圖片貼文 / 素材產生時可直接從雲端載入。
+          品牌、診所與療程的唯一資料來源，產文、圖片、排程都讀這裡。改完<strong className="text-brand-700">記得按「儲存到雲端」</strong>才會生效。
         </p>
         <ul className="mt-3 space-y-1 text-xs text-sand-500">
-          <li>• <strong>同名覆蓋</strong>：用相同名稱再存一次會直接更新，不會多一筆</li>
-          <li>• <strong>備份</strong>：可同時按「💾 本機」+「📥 匯出 JSON」做多層備份</li>
+          <li>• <strong>開放／關閉</strong>：貼文只能提有勾「開放」的療程</li>
+          <li>• <strong>備份</strong>：按「JSON 備份 → 匯出」可以存一份在電腦上</li>
           <li>• <strong>跨裝置</strong>：雲端設定在任何電腦/瀏覽器都看得到</li>
         </ul>
       </div>

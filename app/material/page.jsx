@@ -7,6 +7,7 @@ import { useEffect, useState } from 'react';
 import {
   medicalClinicProfile, MATERIAL_TYPES, MEDICAL_SCENES, medicalSceneByKey, CANONICAL_PROFILE_NAME,
 } from '@/lib/verticals.js';
+import { openProducts } from '@/lib/open-products.js';
 import { loadCanonicalProfile } from '@/lib/profile-store.js';
 import { decorateImageUrl } from '@/lib/overlay.js';
 
@@ -42,7 +43,7 @@ const TEXT_MODES = [
 export default function MaterialPage({ heading }) {
   // 預設用內建 BEST FRIEND;若雲端固定槽有存檔(價格/療程有改過)就自動覆蓋 → 跨裝置一致
   const [profile, setProfile] = useState(DEFAULT_PROFILE);
-  const treatments = (profile.products || []).filter((p) => p?.name && p.include_in_image_gen !== false); // 只用有啟用(納入生成)的療程
+  const treatments = openProducts(profile.products); // 只用有開放的療程
 
   useEffect(() => {
     (async () => {
@@ -230,7 +231,7 @@ export default function MaterialPage({ heading }) {
                 );
               })}
             </div>
-            <p className="text-[11px] text-sand-400">療程來自「🏷 品牌資訊輸入」的療程資料庫；要改內容請去那裡編輯。</p>
+            <p className="text-[11px] text-sand-400">這裡只列「品牌與療程」裡有開放的療程，要改內容請去那裡編輯。</p>
           </div>
 
           {/* 共用設定 */}
@@ -292,7 +293,7 @@ export default function MaterialPage({ heading }) {
                 <label className={`flex items-center gap-2 text-sm ${brandLogo ? 'cursor-pointer text-sand-700' : 'text-sand-400'}`}>
                   <input type="checkbox" checked={useLogo && !!brandLogo} disabled={!brandLogo} onChange={(e) => setUseLogo(e.target.checked)} className="size-4 rounded border-sand-300 text-brand-600 focus:ring-brand-500 disabled:opacity-40" />
                   帶入品牌 LOGO
-                  {!brandLogo && <span className="text-[11px] text-sand-400">（先到「品牌資訊輸入」填 LOGO URL）</span>}
+                  {!brandLogo && <span className="text-[11px] text-sand-400">（先到「品牌與療程」填 LOGO URL）</span>}
                 </label>
               </div>
             </div>

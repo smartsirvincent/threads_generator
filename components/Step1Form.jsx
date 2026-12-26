@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   listProfiles, getProfile, saveProfile, deleteProfile, getLastUsedName,
   getCloudIndex, addToCloudIndex, removeFromCloudIndex, mergeCloudProfiles,
-  loadCanonicalProfile,
+  loadCanonicalProfile, fetchCanonicalProfile,
 } from '@/lib/profile-store.js';
 import { CANONICAL_PROFILE_NAME } from '@/lib/verticals.js';
+import { openProducts, closedProducts } from '@/lib/open-products.js';
 
 const ALL_PLATFORMS = ['Threads', 'IG', 'FB'];
 
@@ -85,6 +86,17 @@ export default function Step1Form({
   const [priceBlob, setPriceBlob] = useState('');
   const [priceBusy, setPriceBusy] = useState(false);
   const [priceMsg, setPriceMsg] = useState('');
+  // 雲端資料讀到了才能存:讀不到時畫面上是內建範本(每個療程都是開放),存下去會把關掉的療程又打開
+  const [cloudLoad, setCloudLoad] = useState('loading');   // loading | ok | error:原因
+  const savedRef = useRef('');                             // 上次讀到或存好的內容,用來判斷「有改動還沒存」
+  const snapshot = (p) => JSON.stringify([p.brand, p.brand_summary, p.audience, p.brand_persona, p.purchase_url, p.brand_logos, p.avoid_terms, p.clinic, p.products]);
+  const dirty = cloudLoad === 'ok' && !!savedRef.current && savedRef.current !== snapshot(input);
+  async function loadCloud() {
+    setCloudLoad('loading');
+    const { profile: canon, error: why } = await fetchCanonicalProfile(CANONICAL_PROFILE_NAME);
+    if (canon?.products?.length) { savedRef.current = snapshot({ ...input, ...canon }); applyProfile(canon); setCloudLoad('ok'); }
+    else setCloudLoad(why ? `error:${why}` : 'ok');      // 沒有錯誤=還沒存過,可以直接存第一份
+  }
 
   async function applyPrices() {
     const names = (input.products || []).map((p) => (p.name || '').trim()).filter(Boolean);
@@ -120,13 +132,7 @@ export default function Step1Form({
     // 單一品牌:雲端只顯示固定槽 (BEST FRIEND),隱藏其他舊專案殘留的存檔,避免誤載入/404
     setCloudProfiles(getCloudIndex().filter((p) => (p.name || '').trim() === CANONICAL_PROFILE_NAME));
     refreshCloudProfiles();
-    // 跨裝置:自動載入固定槽的雲端存檔 (若有),覆蓋預設內建範本
-    (async () => {
-      const canon = await loadCanonicalProfile(CANONICAL_PROFILE_NAME);
-      if (canon && Array.isArray(canon.products) && canon.products.length > 0) {
-        applyProfile(canon);
-      }
-    })();
+    loadCloud();   // 跨裝置:自動載入固定槽的雲端存檔,覆蓋內建範本
   }, []);
 
   function refreshProfiles() {
@@ -186,6 +192,7 @@ export default function Step1Form({
   async function handleSaveCloud() {
     // 單一品牌:一律存到固定槽 (跨裝置一致),不再問名稱
     const name = CANONICAL_PROFILE_NAME;
+    if (cloudLoad !== 'ok') return;
     setCloudBusy(true);
     setCloudError('');
     try {
@@ -212,6 +219,7 @@ export default function Step1Form({
       const entry = { publicId: data.publicId, url: data.url, name, createdAt: new Date().toISOString() };
       addToCloudIndex(entry);
       setCloudProfiles((arr) => [entry, ...arr.filter((p) => p.publicId !== entry.publicId)]);
+      savedRef.current = snapshot(input);
       setCloudError('✓ 已存雲端(跨裝置)');
       setTimeout(() => setCloudError(''), 2500);
     } catch (e) {
@@ -384,7 +392,7 @@ export default function Step1Form({
                 <button
                   key={name}
                   type="button"
-                  onClick={() => onLoadSample(name)}
+                  onClick={() => { if (window.confirm('要用程式內建的範本蓋掉畫面上的內容嗎？\n\n範本裡每個療程都是「開放」，價格也是舊的。按儲存之前，雲端的資料不會變。')) onLoadSample(name); }}
                   className="rounded-md border border-stone-300 px-2 py-0.5 text-stone-600 hover:bg-stone-50"
                 >
                   {name}
@@ -397,17 +405,17 @@ export default function Step1Form({
           <div className="flex flex-wrap items-center gap-3 rounded-lg bg-stone-50 p-3 text-xs">
             {loadOnly ? (
               <span className="text-stone-600">
-                ☁️ 已自動載入雲端的品牌資料庫（跨裝置一致）。要改療程 / 價格請去 <a href="/brand" className="font-semibold text-emerald-700 underline">🏷 品牌資訊輸入</a>。
+                ☁️ 已自動載入雲端的品牌資料庫（跨裝置一致）。要改療程 / 價格請去 <a href="/brand" className="font-semibold text-emerald-700 underline">品牌與療程</a>。
               </span>
             ) : (
               <>
                 <button
                   type="button"
                   onClick={handleSaveCloud}
-                  disabled={cloudBusy}
+                  disabled={cloudBusy || cloudLoad !== 'ok'}
                   className="rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-700 disabled:opacity-50"
                 >
-                  {cloudBusy ? '儲存中…' : '☁️ 儲存到雲端（跨裝置）'}
+                  {cloudBusy ? '儲存中…' : cloudLoad === 'loading' ? '讀取中…' : '☁️ 儲存到雲端（跨裝置）'}
                 </button>
                 <span className="text-stone-500">改完療程 / 價格後按這裡，所有裝置重整就會同步。</span>
                 {cloudError && (
@@ -426,6 +434,12 @@ export default function Step1Form({
               </>
             )}
           </div>
+          {!loadOnly && cloudLoad.startsWith('error') && (
+            <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[13px] text-red-700">
+              <p className="min-w-0 flex-1">讀不到雲端的品牌資料（{cloudLoad.slice(6)}）。下面顯示的是內建範本，每個療程都是開放；現在存檔會把關掉的療程又打開，所以先不能存。</p>
+              <button type="button" onClick={loadCloud} className="btn-secondary !py-1.5 text-xs">再讀一次</button>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -587,12 +601,12 @@ export default function Step1Form({
       <div className="card space-y-4">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold text-stone-900">
-            療程資料庫 <span className="text-sm font-normal text-stone-500">({(input.products || []).length} 個療程)</span>
+            療程資料庫 <span className="text-sm font-normal text-stone-500">（開放 {openProducts(input.products).length} 個，關閉 {closedProducts(input.products).length} 個）</span>
           </h2>
-          <p className="text-xs text-stone-500">
-            勾選「納入生成」的療程才會被產文 / 圖片 / 素材使用
-          </p>
         </div>
+        <p className="rounded-lg border border-brand-200 bg-brand-50/50 px-3 py-2 text-[13px] leading-relaxed text-stone-700">
+          <strong>貼文只能提有勾「開放」的療程。</strong>沒勾的、還有不在這張清單上的（例如植髮、隆鼻），產文時不會寫，排程和發文前也會再檢查一次，提到就擋下來。改完要儲存才會生效。
+        </p>
 
         {/* ===== 批次貼價格 → AI 自動分配到各療程 ===== */}
         <details className="rounded-lg border border-gold-200 bg-gold-50/50 p-3">
@@ -643,6 +657,12 @@ export default function Step1Form({
         >
           + 新增療程
         </button>
+        {dirty && (
+          <div role="status" className="sticky bottom-4 z-30 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gold-300 bg-gold-50 px-4 py-2.5 text-[13px] text-gold-700 shadow-lift">
+            <span>有改動還沒儲存，現在產文用的還是舊的設定。</span>
+            <button type="button" onClick={handleSaveCloud} disabled={cloudBusy} className="btn-primary !py-1.5 text-xs">{cloudBusy ? '儲存中…' : '儲存到雲端'}</button>
+          </div>
+        )}
       </div>
 
       {showImageHint && (
@@ -687,7 +707,7 @@ function ProductCard({ index, product, onChange, onRemove, canRemove, showImageG
 
   const styles = product.image_styles || { scene: true, character: true, product: false, ecommerce: false };
 
-  const enabled = product.include_in_image_gen !== false;
+  const enabled = product.include_in_image_gen !== false;   // 開放=可以在貼文裡提到
   return (
     <div className={`rounded-xl border p-4 ${
       !enabled ? 'border-stone-300 bg-stone-100/60 opacity-70' : 'border-stone-200 bg-stone-50/40'
@@ -696,14 +716,14 @@ function ProductCard({ index, product, onChange, onRemove, canRemove, showImageG
         <span className="flex size-6 items-center justify-center rounded-full bg-stone-200 text-xs font-medium text-stone-600">
           {index + 1}
         </span>
-        <label className="flex items-center gap-1.5 text-xs text-stone-600" title="勾選才會被產文/圖片/素材使用">
+        <label className={`flex items-center gap-1.5 text-xs font-medium ${enabled ? 'text-brand-700' : 'text-stone-500'}`} title="勾選才能在貼文、圖片、素材裡提到">
           <input
             type="checkbox"
             checked={enabled}
             onChange={(e) => onChange({ include_in_image_gen: e.target.checked })}
             className="size-4 rounded border-stone-300 text-brand-600 focus:ring-brand-500"
           />
-          納入生成
+          {enabled ? '開放' : '關閉'}
         </label>
         <input
           className="input min-w-[140px] flex-1"

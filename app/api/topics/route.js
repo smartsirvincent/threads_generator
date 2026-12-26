@@ -19,7 +19,8 @@ async function readSlot(prefix, publicId) {
   const match = list.find((r) => (r.public_id || '').replace(/\.json$/, '') === publicId);
   if (!match?.secure_url) return [];
   const r = await fetch(match.secure_url, { cache: 'no-store' });
-  if (!r.ok) return [];
+  // 檔案在、卻讀不到:一定要丟錯。當成「沒有主題」的話,接下來的存檔會把整份主題庫蓋成空的
+  if (!r.ok) throw new Error(`讀不到主題庫(HTTP ${r.status}),請稍後再試`);
   const data = await r.json();
   return Array.isArray(data.topics) ? data.topics : [];
 }

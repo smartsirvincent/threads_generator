@@ -1,8 +1,10 @@
 // 排程佇列:待發貼文清單(存 Cloudinary 固定槽)。GET 列出;POST 依 action 增/刪。
 import { NextResponse } from 'next/server';
-import { readQueue, writeQueue, readPriceChanges, publishThreads, appendPostLog, readTopics } from '@/lib/threads.js';
+import { readQueue, writeQueue, readPriceChanges, publishThreads, appendPostLog, readTopics, readProducts } from '@/lib/threads.js';
 import { hasCloudinary } from '@/lib/cloudinary.js';
 import { tzParts, validSlots, occupiedSet, isOnSlot, nextFreeSlot, slotKey } from '@/lib/slots.js';
+import { checkLogin } from '@/lib/site-auth.js';
+import { makeProductCheck, describeBlocked } from '@/lib/open-products.js';
 
 export const runtime = 'nodejs';
 export const maxDuration = 120;
@@ -83,6 +85,9 @@ export async function GET() {
 }
 
 export async function POST(req) {
+  // 這支可以立刻發文、也可以排進佇列讓排程去發,除了 middleware 之外自己再確認一次登入
+  const denied = await checkLogin(req);
+  if (denied) return NextResponse.json({ error: denied.error, needLogin: denied.needLogin }, { status: denied.status });
   try {
     if (!hasCloudinary()) return NextResponse.json({ error: 'Cloudinary 未設定' }, { status: 503 });
     const body = await req.json();
@@ -100,6 +105,15 @@ export async function POST(req) {
           scheduledTs: Number(x.scheduledTs) || Date.now(),
           status: 'pending', mediaId: '', permalink: '', error: '',
         }));
+      // 提到沒開放的療程就不能排(發文當下還會再檢查一次,見 publishThreads)
+      const check = makeProductCheck(await readProducts());
+      const blocked = add.map((x, i) => ({ i, hits: check(x.text) })).filter((x) => x.hits.length);
+      if (blocked.length) {
+        return NextResponse.json({
+          error: `${add.length > 1 ? `有 ${blocked.length} 篇` : '這篇'}${describeBlocked(blocked[0].hits)}。整批都還沒排進去,請先修改內容。`,
+          blocked,
+        }, { status: 400 });
+      }
       const topics = await readTopics();
       const bad = await rejectOffSlot(add, topics);
       if (bad) return NextResponse.json({ error: bad }, { status: 400 });
@@ -120,6 +134,10 @@ export async function POST(req) {
     }
     if (action === 'update') {
       const patch = body.patch || {};
+      if (typeof patch.text === 'string') {
+        const hits = makeProductCheck(await readProducts())(patch.text);
+        if (hits.length) return NextResponse.json({ error: `${describeBlocked(hits)}。還沒存,請先修改內容。`, blocked: hits }, { status: 400 });
+      }
       let movedTo = 0;
       // 改時間時同樣守「同主題同時段只能一篇」,撞到就往後排
       if (patch.scheduledTs) {
@@ -155,9 +173,10 @@ export async function POST(req) {
       try {
         sent = await publishThreads(it.text, it.imageUrl || '');
       } catch (e) {
-        // 沒發出去:記成失敗、拿掉記號
-        try { await saveResult(it.id, { status: 'failed', error: String(e.message).slice(0, 200), attemptTs: 0, attemptId: '' }); } catch (_) {}
-        return NextResponse.json({ error: e.message }, { status: 500 });
+        // 沒發出去:記成失敗、拿掉記號。只是暫時讀不到療程清單的話,狀態照舊,等一下可以再試
+        const patch = e.retryable ? { status: it.status } : { status: 'failed', error: String(e.message).slice(0, 200) };
+        try { await saveResult(it.id, { ...patch, attemptTs: 0, attemptId: '' }); } catch (_) {}
+        return NextResponse.json({ error: e.message, blocked: e.blocked }, { status: e.blocked ? 400 : 500 });
       }
       // 到這裡已經發出去了。後面存結果、記紀錄就算失敗,也不能回報成「發送失敗」:使用者會再按一次,同一篇就發兩次。
       const postedTs = Date.now();

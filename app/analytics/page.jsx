@@ -2,6 +2,7 @@
 
 // 成效分析:選期間(預設近 30 天)→ 依型態/主題彙整 + 過去期間最佳 10 篇
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 
 const dstr = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const DAY = 86400000;
@@ -81,7 +82,7 @@ export default function AnalyticsPage() {
       {/* 依主題 */}
       <Section title="依主題" action={<span className="text-[11px] text-sand-400">排序:{hasInsights ? '瀏覽數' : '發文數'}</span>}>
         <MetricTable rows={(data?.byTopic || []).map((r) => ({ label: r.topicName, ...r }))} nameHead="主題" cols={METRIC_COLS} hasInsights={hasInsights}
-          extra={(r) => <a href="/post" className="text-brand-600 underline">用此主題產文</a>} />
+          extra={(r) => <Link href={`/post?tab=produce&name=${encodeURIComponent(r.topicName)}`} className="text-brand-600 underline">用此主題產文</Link>} />
       </Section>
 
       {/* Top 10 */}

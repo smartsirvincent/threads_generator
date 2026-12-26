@@ -1,14 +1,17 @@
 // 綜合 cron:①發送到期的排程貼文 ②若開啟「每日自動產文」且今日未產,依近期成效最佳主題產 1 篇並排入佇列
-// 排程每 10~15 分鐘打這裡(GET);前端也可 POST 手動觸發。一輪只發 1 則,避免多篇擠在同一分鐘。
+// 排程每 10~15 分鐘打這裡(GET 或 POST 都可以,都要帶排程密鑰,見檔尾的 cronGate)。一輪只發 1 則,避免多篇擠在同一分鐘。
 import { NextResponse } from 'next/server';
 import {
   getThreadsCreds, publishThreads, appendPostLog, readPostLog,
   readQueue, writeQueue, readSettings, writeSettings, readTopics, readCanonicalProfile,
-  readWeekly, maybeRefreshThreadsToken,
+  readWeekly, maybeRefreshThreadsToken, readProducts,
 } from '@/lib/threads.js';
 import { writePost } from '@/lib/post-writer.js';
 import { makeWeatherPost } from '@/lib/weather.js';
 import { medicalClinicProfile } from '@/lib/verticals.js';
+import { isOpen, makeProductCheck, openDims } from '@/lib/open-products.js';
+import { topicGaps } from '@/lib/slots.js';
+import { AUTH_REQUIRED, safeEqual } from '@/lib/site-auth.js';
 
 // 區分變數交叉組合(與前端一致)
 function activeDimsOf(topic) {
@@ -39,7 +42,7 @@ function crossCombo(dims, idx) {
 // 依主題綁定的療程排出取用清單(★=3倍),再依 seed 取一個 + 組 context(與前端一致)
 function weeklyTreatmentContext(topic, products, seed) {
   const names = topic?.treatments || []; const starred = topic?.starred || [];
-  const prods = names.map((n) => products.find((p) => p.name === n)).filter((p) => p && p.include_in_image_gen !== false);
+  const prods = names.map((n) => products.find((p) => p.name === n)).filter((p) => p && isOpen(p));
   if (!prods.length) return '';
   const list = []; for (const p of prods) { const w = starred.includes(p.name) ? 3 : 1; for (let k = 0; k < w; k++) list.push(p); }
   const p = list[seed % list.length]; if (!p) return '';
@@ -68,9 +71,10 @@ const BASE = 'https://graph.threads.net/v1.0';
 const CATCHUP_AFTER_MS = 90 * 60000;
 const CATCHUP_MAX = 4;
 const POST_SPACING_MS = 70000;
-// 函式上限 300 秒:產文最多用到 150 秒,超過就留給下一輪接著做;發文要在 240 秒前收尾
+// 函式上限 300 秒:產文最多用到 150 秒,超過就留給下一輪接著做;
+// 發一則最久要 40 幾秒(等 Threads 處理,見 lib/threads.js),所以 215 秒之後不再開始發新的一則
 const MATERIALIZE_BUDGET_MS = 150000;
-const RUN_BUDGET_MS = 240000;
+const RUN_BUDGET_MS = 215000;
 // 天氣文、每日自動產文都要先產文(幾十秒),這一輪已經跑超過這麼久就留給下一輪,免得撞到 300 秒上限被中斷
 const GENERATE_START_BUDGET_MS = 200000;
 const LOCK_TTL_MS = 6 * 60000;
@@ -224,6 +228,15 @@ async function runLocked(ctx, out) {
     }
   };
 
+  // 寫了幾版都還是提到沒開放的療程(e.blocked):再試也一樣,所以不重試,
+  // 在佇列記一則「失敗」並寫明原因,讓人改主題、或自己補一篇。
+  const addBlocked = async (item, e) => {
+    out.blocked = [...(out.blocked || []), `${item.topicName}:${errText(e)}`];
+    const latest = await readQ();
+    if (latest.some((x) => x.id === item.id)) return;
+    await writeQ([...latest, { ...item, text: e.text || '', status: 'failed', mediaId: '', permalink: '', error: errText(e), auto: true }]);
+  };
+
   // ⓪-2 每週排程 → 今天的時段materialize成佇列(每天一次)。排程設在各「主題」上(topic.schedule)。
   try {
     const s2 = await readSettings();
@@ -234,32 +247,15 @@ async function runLocked(ctx, out) {
       const topics = await readTopics();
       // 今天佇列裡已經有的(含手動送排程、已發),用來避免同一主題同一天重複
       const existing = await readQ();
-      const dayStart = tzTs(today, 0, 0);
-      const dayEnd = dayStart + 86400000;
-      const sameDay = existing.filter((x) => (x.scheduledTs || 0) >= dayStart && (x.scheduledTs || 0) < dayEnd);
-      const hhmmTz = (ts) => new Date(ts + TZ_MIN * 60000).toISOString().slice(11, 16);
-      // 收集今天要發的 (topic, time);已經有同主題的貼文就不再重複排
-      const due = [];
-      for (const topic of topics) {
-        if (topic.enabled === false) continue;
-        const slots = (topic.schedule || []).filter((s) => s.weekday === dow && /^\d{2}:\d{2}$/.test(s.time || ''));
-        if (!slots.length) continue;
-        const mine = sameDay.filter((x) => x.topicId === topic.id);
-        // 當天該主題已有的則數 >= 排定時段數 → 整個略過(例如使用者已手動排了)
-        let quota = slots.length - mine.length;
-        if (quota <= 0) continue;
-        for (const slot of slots) {
-          if (quota <= 0) break;
-          if (mine.some((x) => hhmmTz(x.scheduledTs) === slot.time)) continue; // 同時段已有,跳過
-          due.push({ topic, time: slot.time });
-          quota--;
-        }
-      }
+      // 今天哪些時段還沒有文章:跟總覽、月曆畫面上的「缺」用同一份算法(從今天 00:00 算起,已過的時段也補)
+      const due = topics.filter((t) => t.enabled !== false)
+        .flatMap((topic) => topicGaps(topic, existing, { fromTs: tzTs(today, 0, 0), days: 1 }).map((g) => ({ topic, time: g.time })));
       let made = 0;
       let unfinished = false;
       if (due.length) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
         const products = prof.products || [];
+        const check = makeProductCheck(await readProducts());
         let seed = 0;
         for (const { topic, time } of due) {
           // 產文比以前慢(新模型、超字數還會重寫一次),一輪做不完就留給下一輪接著做,不要整輪逾時白做
@@ -269,7 +265,7 @@ async function runLocked(ctx, out) {
           const id = `wk-${dateKey}-${topic.id}-${time.replace(':', '')}`;
           try {
             const tc = weeklyTreatmentContext(topic, products, dow + seed);
-            const combo = crossCombo(activeDimsOf(topic), dow + seed);
+            const combo = crossCombo(openDims(activeDimsOf(topic), check), dow + seed);   // 變數裡沒開放的療程不拿來寫
             const text = await writePost({ type: topic.type, topicName: topic.name, prompt: topic.prompt, brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, variant: dow + seed, treatmentContext: tc, culture: !!topic.culture, varLabel: combo.label, variableValue: combo.value });
             if (text) {
               // 產完才重讀佇列、只加這一則:產文那十幾秒內使用者新排的,不會被舊資料蓋掉
@@ -280,7 +276,10 @@ async function runLocked(ctx, out) {
                 made++;
               }
             }
-          } catch (e) { unfinished = true; out.weeklyError = errText(e); }
+          } catch (e) {
+            if (e.blocked) await addBlocked({ id, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs }, e);
+            else { unfinished = true; out.weeklyError = errText(e); }
+          }
           seed++;
         }
       }
@@ -303,7 +302,13 @@ async function runLocked(ctx, out) {
       const nowMin = today.getUTCHours() * 60 + today.getUTCMinutes();
       if (s3.lastWeatherDate !== dateKey && nowMin >= dueMin && Date.now() - t0 < GENERATE_START_BUDGET_MS) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
-        const { text } = await makeWeatherPost({ brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic });
+        let text = '';
+        try {
+          ({ text } = await makeWeatherPost({ brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic }));
+        } catch (e) {
+          if (!e.blocked) throw e;
+          await addBlocked({ id: `wx-${dateKey}`, topicId: '', topicName: '天氣提醒', type: 'text', scheduledTs: Date.now() }, e);
+        }
         if (text) {
           const items0 = await readQ();
           if (!items0.some((x) => x.id === `wx-${dateKey}`)) {
@@ -329,6 +334,7 @@ async function runLocked(ctx, out) {
         if (Date.now() - t0 + POST_SPACING_MS > RUN_BUDGET_MS) break;
         await sleep(POST_SPACING_MS);
       }
+      if (Date.now() - t0 > RUN_BUDGET_MS) break;   // 產文花太久:下一輪再發
       it = await claimNext();
     } catch (e) { out.queueError = errText(e); break; }
     if (!it) break;
@@ -337,7 +343,11 @@ async function runLocked(ctx, out) {
       const { mediaId, permalink } = await publishThreads(it.text, it.imageUrl || '');
       patch = { status: 'posted', mediaId, permalink, postedTs: Date.now(), error: '', attemptTs: 0, attemptId: '' };
       out.posted++;
-    } catch (e) { patch = { status: 'failed', error: errText(e), attemptTs: 0, attemptId: '' }; out.failed++; }
+    } catch (e) {
+      // 還沒送出,只是現在讀不到療程清單:拿掉記號,留到下一輪再發
+      if (e.retryable) { out.queueError = errText(e); try { await releaseClaim(it.id); } catch (_) {} break; }
+      patch = { status: 'failed', error: errText(e), attemptTs: 0, attemptId: '' }; out.failed++;
+    }
     // 結果一定要存回去:讀最新的佇列、只改這一則。存不成就隔久一點再試。
     // 全部試完還是存不成 → 那一則會停在「正要發」,下一輪不會重發,10 分鐘後改標成失敗請人確認。
     let saved = false;
@@ -373,15 +383,23 @@ async function runLocked(ctx, out) {
       const topic = await pickTopic(topics, token);
       if (topic) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
-        const combo = crossCombo(activeDimsOf(topic), Math.floor(now / 86400000));
-        const text = await writePost({ type: topic.type, topicName: topic.name, prompt: topic.prompt, brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, culture: !!topic.culture, varLabel: combo.label, variableValue: combo.value });
-        if (text) {
+        const check = makeProductCheck(await readProducts());
+        const combo = crossCombo(openDims(activeDimsOf(topic), check), Math.floor(now / 86400000));
+        let text = ''; let blockedErr = null;
+        try {
+          text = await writePost({ type: topic.type, topicName: topic.name, prompt: topic.prompt, brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, culture: !!topic.culture, varLabel: combo.label, variableValue: combo.value });
+        } catch (e) { if (!e.blocked) throw e; blockedErr = e; }
+        if (text || blockedErr) {
           // 先記「這一天產過了」再排進佇列。順序反過來的話,佇列寫好、這一步卻沒存成,下一輪會再產一篇。
           // 記的時間對齊上一次(往後推整數個 24 小時),每天就固定在差不多同一個時間產,不會一天比一天晚。
           await patchSettings({ lastAutoTs: prev ? now - ((now - prev) % AUTO_EVERY_MS) : now });
-          const q = await readQ();
-          await writeQ([...q, { id: `auto-${now}`, text, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now, status: 'pending', mediaId: '', permalink: '', error: '', auto: true }]);
-          out.autoGenerated = true; out.autoTopic = topic.name;
+          const item = { id: `auto-${now}`, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now };
+          if (blockedErr) await addBlocked(item, blockedErr);
+          else {
+            const q = await readQ();
+            await writeQ([...q, { ...item, text, status: 'pending', mediaId: '', permalink: '', error: '', auto: true }]);
+            out.autoGenerated = true; out.autoTopic = topic.name;
+          }
         }
       }
     }
@@ -394,14 +412,32 @@ async function runLocked(ctx, out) {
   return out;
 }
 
-export async function GET(req) {
-  const secret = process.env.CRON_SECRET;
-  if (secret) {
-    const auth = req.headers.get('authorization') || '';
-    if (auth !== `Bearer ${secret}`) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+// ── 誰可以觸發排程 ──
+// 這個端點不走網站登入(middleware.js 放行這個路徑,因為呼叫端是排程服務,沒有登入 cookie),
+// 所以一定要帶密鑰:Authorization: Bearer <CRON_SECRET>。GET、POST 都一樣。
+//   · Vercel 排程:專案有設 CRON_SECRET 時會自動帶(值在每次部署上線時讀進去,改了要重新部署)。
+//   · GitHub Actions 備援:用 repo secret CRON_SECRET 帶同一個值。
+// 還沒設 CRON_SECRET 時:
+//   · 部署出去的站,AUTH_REQUIRED(lib/site-auth.js)打開之前照舊放行,排程才不會停。打開之後一律拒絕:
+//     寧可排程停下來(Vercel 的執行紀錄會看到失敗),也不要悄悄變回任何知道網址的人都能觸發。
+//   · 本機開發一律拒絕:.env 是正式站的金鑰,在本機打一下就會真的發文。
+function cronGate(req) {
+  const secret = process.env.CRON_SECRET || '';
+  if (!secret) {
+    if (!AUTH_REQUIRED && process.env.NODE_ENV === 'production') return null;
+    return NextResponse.json({ error: '排程密鑰(環境變數 CRON_SECRET)尚未設定,排程暫停' }, { status: 503 });
   }
+  if (!safeEqual(req.headers.get('authorization') || '', `Bearer ${secret}`)) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+  return null;
+}
+
+export async function GET(req) {
+  const denied = cronGate(req);
+  if (denied) return denied;
   try { return NextResponse.json(await run()); } catch (e) { return NextResponse.json({ error: e.message }, { status: 500 }); }
 }
-export async function POST() {
+export async function POST(req) {
+  const denied = cronGate(req);
+  if (denied) return denied;
   try { return NextResponse.json(await run()); } catch (e) { return NextResponse.json({ error: e.message }, { status: 500 }); }
 }

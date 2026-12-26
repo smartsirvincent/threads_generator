@@ -69,7 +69,14 @@ node generate.js examples/input-87grill.json             # 真實生成
    - `CLOUDINARY_CLOUD_NAME`
    - `CLOUDINARY_API_KEY`
    - `CLOUDINARY_API_SECRET`
+   - `SITE_PASSWORD`（網站登入密碼；設了才會要求登入）
+   - `CRON_SECRET`（排程密鑰；設了之後 `/api/cron/tick` 只收帶這個值的請求。GitHub repo secrets 要設同一個值）
+   - `TOKEN_SECRET`（Threads token 加密金鑰；設了以後不要改也不要刪）
 4. Deploy
+
+環境變數改了要重新部署才會生效。三個安全相關變數的說明在 `.env.example`。前兩個沒設時網站照舊能用，但知道網址的人都能操作；都設好、確認登入和排程正常之後，把 `lib/site-auth.js` 的 `AUTH_REQUIRED` 改成 `true`，以後漏設就會整站擋下。
+
+**本機測試不要直接用 `.env` 跑**：`.env` 是正式站的金鑰，本機打一下 `/api/cron/tick` 就會真的發文。要測登入、排程密鑰這些檢查，用假金鑰模式：`npm run build` 之後 `node scripts/dev-safe.mjs`（預設 port 3491，測試用密碼寫在腳本裡）。要邊改邊看畫面就加 `--dev`，不用先 build。
 
 **Function timeout 限制**：
 | Vercel Plan | maxDuration | 適用情境 |

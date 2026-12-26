@@ -4,6 +4,7 @@ import { listRawResources, hasAdminCloudinary } from '@/lib/cloudinary.js';
 
 export const runtime = 'nodejs';
 export const maxDuration = 30;
+export const dynamic = 'force-dynamic';   // 沒加的話,建置時就把結果固定下來,之後看到的都是部署當下的舊清單
 
 export async function GET() {
   try {

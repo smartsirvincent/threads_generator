@@ -1,9 +1,10 @@
-// Threads 連線設定:GET 回連線狀態(帳號/到期/最後續期);POST 儲存憑證 / 立即續期 / 解除
+// Threads 連線設定:GET 回連線狀態(帳號/到期/最後續期);POST 儲存憑證 / 立即續期 / 解除 / 檢查換掉的舊 token
 import { NextResponse } from 'next/server';
 import {
-  readThreadsAuth, writeThreadsAuth, saveThreadsAuth, clearThreadsAuth, getThreadsCreds,
-  validateThreadsToken, refreshThreadsToken, maybeRefreshThreadsToken,
+  readThreadsAuth, readThreadsAuthState, writeThreadsAuth, saveThreadsAuth, clearThreadsAuth, getThreadsCreds,
+  validateThreadsToken, refreshThreadsToken, maybeRefreshThreadsToken, checkPrevTokens,
 } from '@/lib/threads.js';
+import { checkLogin, sitePassword } from '@/lib/site-auth.js';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,7 +12,7 @@ export const dynamic = 'force-dynamic';
 const DAY = 86400000;
 
 async function status() {
-  const a = await readThreadsAuth().catch(() => null);
+  const { auth: a, prev } = await readThreadsAuthState();
   const creds = await getThreadsCreds();
   const now = Date.now();
   const expiresTs = a?.expiresTs || 0;
@@ -26,6 +27,9 @@ async function status() {
     refreshError: a?.refreshError || '',
     encrypted: !!a?.token?.enc,
     encAvailable: !!process.env.TOKEN_SECRET,
+    loginOn: !!sitePassword(),          // 有沒有開登入保護(連線設定頁用來提醒)
+    // 換 token 之後留著的舊 token:還有幾顆沒確認失效、上次確認全部失效的時間(不含 token 本身)
+    prev,
   };
 }
 
@@ -35,6 +39,9 @@ export async function GET() {
 }
 
 export async function POST(req) {
+  // 這支會換掉或清掉發文用的 token,除了 middleware 之外自己再確認一次登入
+  const denied = await checkLogin(req);
+  if (denied) return NextResponse.json({ error: denied.error, needLogin: denied.needLogin }, { status: denied.status });
   const body = await req.json().catch(() => ({}));
   const action = body.action || 'save';
   try {
@@ -62,6 +69,11 @@ export async function POST(req) {
     if (action === 'clear') {
       await clearThreadsAuth();
       return NextResponse.json({ ok: true, cleared: true, status: await status() });
+    }
+    // 換 token 之後,確認被換掉的舊 token 真的不能用了(只問 Threads「這顆 token 是誰」,不會發文)
+    if (action === 'checkPrev') {
+      const r = await checkPrevTokens();
+      return NextResponse.json({ ok: true, ...r, status: await status() });
     }
     // save
     const userId = String(body.userId || '').trim();

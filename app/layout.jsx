@@ -5,7 +5,7 @@ import Nav from '@/components/Nav';
 
 export const metadata = {
   title: '泰國醫美 Best Friend',
-  description: '社群內容一條龍:品牌與療程 → 內容發文 → 廣告圖片 → 成效分析',
+  description: '發文工作台:看哪裡缺文章、產文、排程、成效',
 };
 
 export default function RootLayout({ children }) {
@@ -31,7 +31,7 @@ export default function RootLayout({ children }) {
                   </h1>
                 </Link>
                 <p className="mt-1 text-[13px] text-sand-500">
-                  社群內容一條龍:品牌與療程 → 內容發文 → 廣告圖片 → 排程發送 → 成效分析。
+                  看哪裡缺文章 → 產文 → 排進時段 → 看成效。
                 </p>
               </div>
             </div>
@@ -40,7 +40,7 @@ export default function RootLayout({ children }) {
 
           <div className="mt-5">
             <Suspense fallback={<div className="h-[88px]" />}>
-              <Nav />
+              <Nav loginOn={!!process.env.SITE_PASSWORD} />
             </Suspense>
           </div>
 
