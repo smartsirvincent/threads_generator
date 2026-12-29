@@ -1,4 +1,4 @@
-// 綜合 cron:①發送到期的排程貼文 ②若開啟「每日自動產文」且今日未產,依近期成效最佳主題產 1 篇並排入佇列
+// 綜合 cron:①發送到期的排程貼文 ②若開啟「每日自動產文」且今日未產,從近期成效較好的主題輪流挑一個,產 1 篇並排入佇列
 // 排程每 10~15 分鐘打這裡(GET 或 POST 都可以,都要帶排程密鑰,見檔尾的 cronGate)。一輪只發 1 則,避免多篇擠在同一分鐘。
 import { NextResponse } from 'next/server';
 import {
@@ -9,50 +9,10 @@ import {
 import { writePost } from '@/lib/post-writer.js';
 import { makeWeatherPost } from '@/lib/weather.js';
 import { medicalClinicProfile } from '@/lib/verticals.js';
-import { isOpen, makeProductCheck, openDims } from '@/lib/open-products.js';
-import { topicGaps } from '@/lib/slots.js';
+import { makeProductCheck } from '@/lib/open-products.js';
+import { topicGaps, isAutoWeather } from '@/lib/slots.js';
+import { nextSeq, recipeFor, recentOpenings, chooseDailyTopic } from '@/lib/rotation.js';
 import { AUTH_REQUIRED, safeEqual } from '@/lib/site-auth.js';
-
-// 區分變數交叉組合(與前端一致)
-function activeDimsOf(topic) {
-  if (topic?.activeDims?.length) return topic.activeDims;
-  if (topic?.variables?.length) return [{ label: topic.varLabel || '對象', values: topic.variables }];
-  return [];
-}
-function pickStride(total) {
-  if (total <= 2) return 1;
-  const gcd = (a, b) => (b ? gcd(b, a % b) : a);
-  const base = Math.max(2, Math.round(total * 0.6180339887));
-  for (let k = 0; k < total; k++) {
-    const up = base + k; if (up < total && gcd(up, total) === 1) return up;
-    const dn = base - k; if (dn > 1 && gcd(dn, total) === 1) return dn;
-  }
-  return 1;
-}
-function crossCombo(dims, idx) {
-  if (!dims.length) return { label: '', value: '' };
-  const total = dims.reduce((a, d) => a * Math.max(1, (d.values || []).length), 1);
-  const stride = pickStride(total);
-  let rem = ((((idx * stride) % total) + total) % total);
-  const labels = [], values = [];
-  for (const d of dims) { const len = Math.max(1, (d.values || []).length); const vi = rem % len; rem = Math.floor(rem / len); labels.push(d.label); values.push((d.values || [])[vi]); }
-  return { label: labels.join('×'), value: values.filter(Boolean).join(' · ') };
-}
-
-// 依主題綁定的療程排出取用清單(★=3倍),再依 seed 取一個 + 組 context(與前端一致)
-function weeklyTreatmentContext(topic, products, seed) {
-  const names = topic?.treatments || []; const starred = topic?.starred || [];
-  const prods = names.map((n) => products.find((p) => p.name === n)).filter((p) => p && isOpen(p));
-  if (!prods.length) return '';
-  const list = []; for (const p of prods) { const w = starred.includes(p.name) ? 3 : 1; for (let k = 0; k < w; k++) list.push(p); }
-  const p = list[seed % list.length]; if (!p) return '';
-  const inj = topic.inject || {}; const parts = [];
-  if (inj.name !== false) parts.push(`療程名稱:${p.name}`);
-  if (inj.price !== false && p.promo_offer) parts.push(`價格優惠:${p.promo_offer}`);
-  if (p.features) parts.push(`特點:${p.features}`);
-  if (inj.imageFocus !== false && p.image_focus) parts.push(`強化圖片方向:${p.image_focus}`);
-  return parts.join('\n');
-}
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';   // 每次呼叫都要真的執行,不能被當成靜態結果快取
@@ -102,37 +62,40 @@ const dueOf = (items, now) => items
   .filter((x) => x.status === 'pending' && !x.attemptTs && (x.scheduledTs || 0) <= now)
   .sort((a, b) => (a.scheduledTs || 0) - (b.scheduledTs || 0));
 
-async function insightsEngagement(mediaId, token) {
+// 一篇的瀏覽數,抓不到回 null
+async function viewsOf(mediaId, token) {
   try {
-    const qs = new URLSearchParams({ metric: 'likes,replies,reposts,quotes', access_token: token }).toString();
+    const qs = new URLSearchParams({ metric: 'views', access_token: token }).toString();
     const r = await fetch(`${BASE}/${mediaId}/insights?${qs}`);
-    const d = await r.json();
-    let sum = 0; for (const m of (d.data || [])) sum += Number(m?.values?.[0]?.value ?? m?.total_value?.value ?? 0) || 0;
-    return sum;
-  } catch (_) { return 0; }
+    const m = (await r.json()).data?.[0];
+    return m?.values?.[0]?.value ?? m?.total_value?.value ?? null;
+  } catch (_) { return null; }
 }
 
-// 挑「效果最好的主題」:有 insights 用近30天互動最高的 topicName;否則挑最久沒用到的 enabled 主題
-async function pickTopic(topics, token) {
-  const enabled = topics.filter((t) => t.enabled !== false && t.name);
-  if (enabled.length === 0) return null;
-  const log = (await readPostLog()).filter((e) => (e.ts || 0) >= Date.now() - 30 * 86400000);
-  if (token && log.length) {
-    const recent = log.slice(0, 40);
-    const byTopic = {};
-    for (let i = 0; i < recent.length; i += 5) {
-      const chunk = recent.slice(i, i + 5);
-      const eng = await Promise.all(chunk.map((e) => e.mediaId ? insightsEngagement(e.mediaId, token) : Promise.resolve(0)));
-      chunk.forEach((e, j) => { const k = e.topicName || ''; byTopic[k] = (byTopic[k] || 0) + eng[j]; });
-    }
-    const best = Object.entries(byTopic).sort((a, b) => b[1] - a[1])[0]?.[0];
-    const match = enabled.find((t) => t.name === best);
-    if (match) return match;
+// 近期每個主題平均一篇有多少瀏覽(最近 30 天、最多 40 篇;發出不到一天的還在累積、抓不到數字的,都不算)。
+// 要用平均:以前用互動加總,可是互動大多是 0,發最多篇的主題有一兩個讚就天天第一,中午那篇連續十天同一個主題。
+async function viewsByTopic(token) {
+  const now = Date.now();
+  const recent = (await readPostLog()).filter((e) => e.mediaId && e.topicId && e.ts >= now - 30 * 86400000 && e.ts <= now - 86400000).slice(0, 40);
+  const by = {};
+  for (let i = 0; i < recent.length; i += 5) {
+    const chunk = recent.slice(i, i + 5);
+    const views = await Promise.all(chunk.map((e) => viewsOf(e.mediaId, token)));
+    chunk.forEach((e, j) => { if (views[j] !== null) (by[e.topicId] ||= []).push(Number(views[j]) || 0); });
   }
-  // fallback:挑最久沒在 log 出現過的(輪替求多元)
-  const lastUsed = {};
-  for (const e of (await readPostLog())) { const k = e.topicName; if (k && !(k in lastUsed)) lastUsed[k] = e.ts || 0; }
-  return enabled.slice().sort((a, b) => (lastUsed[a.name] || 0) - (lastUsed[b.name] || 0))[0];
+  return Object.fromEntries(Object.entries(by).map(([id, list]) => [id, list.reduce((a, b) => a + b, 0) / list.length]));
+}
+
+// 寫一篇主題貼文(每週時段、每日自動共用)。
+//   seq:這個主題的第幾號,決定這篇的療程、變數、寫法(見 lib/rotation.js)
+//   items:目前的佇列,拿最近幾篇的開頭給 AI 看,才不會又寫出一樣的故事
+function writeTopicPost({ topic, seq, whenTs, items, prof, check }) {
+  return writePost({
+    type: topic.type, topicName: topic.name, prompt: topic.prompt, culture: !!topic.culture,
+    brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic,
+    ...recipeFor(topic, prof.products || [], check, seq),
+    recent: recentOpenings(items, (x) => x.topicId === topic.id, whenTs, check),
+  });
 }
 
 async function run() {
@@ -187,6 +150,7 @@ async function runLocked(ctx, out) {
     return q;
   };
   const writeQ = async (items) => { queueFresh = false; await writeQueue(items); noteQueue(items); };
+  const currentQ = async () => (queueFresh && lastQueue ? lastQueue : readQ());   // 手上這份還是最新的就不用重讀
   // 讀佇列,順便收拾「記了正要發、卻一直沒有結果」的:多半是發出去了、結果沒存成功。
   // 不自動重發(同一篇會發兩次),改標成失敗並寫明原因,讓人到 Threads 確認後再決定。
   const readDue = async () => {
@@ -243,7 +207,6 @@ async function runLocked(ctx, out) {
     const today = tzNow();
     const dateKey = tzKey(today);
     if (s2.lastWeeklyDate !== dateKey) {
-      const dow = today.getUTCDay();
       const topics = await readTopics();
       // 今天佇列裡已經有的(含手動送排程、已發),用來避免同一主題同一天重複
       const existing = await readQ();
@@ -254,33 +217,30 @@ async function runLocked(ctx, out) {
       let unfinished = false;
       if (due.length) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
-        const products = prof.products || [];
         const check = makeProductCheck(await readProducts());
-        let seed = 0;
         for (const { topic, time } of due) {
           // 產文比以前慢(新模型、超字數還會重寫一次),一輪做不完就留給下一輪接著做,不要整輪逾時白做
           if (Date.now() - t0 > MATERIALIZE_BUDGET_MS) { unfinished = true; break; }
           const [hh, mm] = String(time).split(':').map(Number);
           const whenTs = tzTs(today, hh === undefined ? 12 : hh, mm);
           const id = `wk-${dateKey}-${topic.id}-${time.replace(':', '')}`;
+          const items = await currentQ();
+          const seq = nextSeq(items, topic.id);
           try {
-            const tc = weeklyTreatmentContext(topic, products, dow + seed);
-            const combo = crossCombo(openDims(activeDimsOf(topic), check), dow + seed);   // 變數裡沒開放的療程不拿來寫
-            const text = await writePost({ type: topic.type, topicName: topic.name, prompt: topic.prompt, brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, variant: dow + seed, treatmentContext: tc, culture: !!topic.culture, varLabel: combo.label, variableValue: combo.value });
+            const text = await writeTopicPost({ topic, seq, whenTs, items, prof, check });
             if (text) {
               // 產完才重讀佇列、只加這一則:產文那十幾秒內使用者新排的,不會被舊資料蓋掉
               const latest = await readQ();
               if (!latest.some((x) => x.id === id)) {
-                latest.push({ id, text, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs, status: 'pending', mediaId: '', permalink: '', error: '', auto: true });
+                latest.push({ id, text, seq, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs, status: 'pending', mediaId: '', permalink: '', error: '', auto: true });
                 await writeQ(latest);
                 made++;
               }
             }
           } catch (e) {
-            if (e.blocked) await addBlocked({ id, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs }, e);
+            if (e.blocked) await addBlocked({ id, seq, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs }, e);
             else { unfinished = true; out.weeklyError = errText(e); }
           }
-          seed++;
         }
       }
       // 全部做完才記「今天做過了」;沒做完的下一輪接著補(已產的會被上面的同時段檢查跳過)
@@ -302,9 +262,10 @@ async function runLocked(ctx, out) {
       const nowMin = today.getUTCHours() * 60 + today.getUTCMinutes();
       if (s3.lastWeatherDate !== dateKey && nowMin >= dueMin && Date.now() - t0 < GENERATE_START_BUDGET_MS) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
+        const recent = recentOpenings(await currentQ(), isAutoWeather, Date.now(), makeProductCheck(await readProducts()), { mine: 4, others: 0, chars: 90 });
         let text = '';
         try {
-          ({ text } = await makeWeatherPost({ brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic }));
+          ({ text } = await makeWeatherPost({ brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, recent, turn: Math.floor(today.getTime() / 86400000) }));
         } catch (e) {
           if (!e.blocked) throw e;
           await addBlocked({ id: `wx-${dateKey}`, topicId: '', topicName: '天氣提醒', type: 'text', scheduledTs: Date.now() }, e);
@@ -380,20 +341,21 @@ async function runLocked(ctx, out) {
     const prev = Number(s.lastAutoTs) || 0;
     if (s.dailyAuto && now - prev >= AUTO_EVERY_MS && now - t0 < GENERATE_START_BUDGET_MS) {
       const topics = await readTopics();
-      const topic = await pickTopic(topics, token);
+      const items = await currentQ();
+      const topic = chooseDailyTopic({ topics, items, avg: await viewsByTopic(token), now });
       if (topic) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
         const check = makeProductCheck(await readProducts());
-        const combo = crossCombo(openDims(activeDimsOf(topic), check), Math.floor(now / 86400000));
+        const seq = nextSeq(items, topic.id);
         let text = ''; let blockedErr = null;
         try {
-          text = await writePost({ type: topic.type, topicName: topic.name, prompt: topic.prompt, brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic, culture: !!topic.culture, varLabel: combo.label, variableValue: combo.value });
+          text = await writeTopicPost({ topic, seq, whenTs: now, items, prof, check });
         } catch (e) { if (!e.blocked) throw e; blockedErr = e; }
         if (text || blockedErr) {
           // 先記「這一天產過了」再排進佇列。順序反過來的話,佇列寫好、這一步卻沒存成,下一輪會再產一篇。
           // 記的時間對齊上一次(往後推整數個 24 小時),每天就固定在差不多同一個時間產,不會一天比一天晚。
           await patchSettings({ lastAutoTs: prev ? now - ((now - prev) % AUTO_EVERY_MS) : now });
-          const item = { id: `auto-${now}`, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now };
+          const item = { id: `auto-${now}`, seq, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now };
           if (blockedErr) await addBlocked(item, blockedErr);
           else {
             const q = await readQ();
@@ -406,7 +368,7 @@ async function runLocked(ctx, out) {
   } catch (e) { out.autoError = errText(e); }
 
   try {
-    const q = queueFresh && lastQueue ? lastQueue : await readQ();
+    const q = await currentQ();
     out.remaining = q.filter((x) => x.status === 'pending').length;
   } catch (_) { out.remaining = null; }
   return out;

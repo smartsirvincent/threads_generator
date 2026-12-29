@@ -251,7 +251,7 @@ function WeeklyScheduler({ topics, todayDow, weatherDaily, dailyAuto, onAdd, onR
       <label className="flex flex-wrap items-center gap-2 rounded-xl border border-brand-200 bg-brand-50/50 px-3 py-2 text-sm text-sand-700">
         <input type="checkbox" checked={!!dailyAuto} disabled={dailyAuto === null} onChange={(e) => onDailyAuto(e.target.checked)} className="size-4 rounded border-sand-300 text-brand-600" />
         🤖 每天額外自動產 1 篇
-        <span className="text-xs text-sand-500">依近期成效最好的主題寫,寫完就發,不占上面的時段</span>
+        <span className="text-xs text-sand-500">從近期瀏覽較高的主題輪流寫,同一個主題至少隔 5 天;寫完就發,不占上面的時段</span>
       </label>
 
       <div className="overflow-x-auto rounded-2xl border border-sand-200">
