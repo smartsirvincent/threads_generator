@@ -12,6 +12,7 @@ import { medicalClinicProfile } from '@/lib/verticals.js';
 import { makeProductCheck } from '@/lib/open-products.js';
 import { topicGaps, isAutoWeather } from '@/lib/slots.js';
 import { nextSeq, recipeFor, recentOpenings, chooseDailyTopic } from '@/lib/rotation.js';
+import { pickScene } from '@/lib/scenes.js';
 import { AUTH_REQUIRED, safeEqual } from '@/lib/site-auth.js';
 
 export const runtime = 'nodejs';
@@ -88,12 +89,13 @@ async function viewsByTopic(token) {
 
 // 寫一篇主題貼文(每週時段、每日自動共用)。
 //   seq:這個主題的第幾號,決定這篇的療程、變數、寫法(見 lib/rotation.js)
+//   scene:這篇綁的情境,整個帳號一起輪(見 lib/scenes.js)
 //   items:目前的佇列,拿最近幾篇的開頭給 AI 看,才不會又寫出一樣的故事
-function writeTopicPost({ topic, seq, whenTs, items, prof, check }) {
+function writeTopicPost({ topic, seq, scene, whenTs, items, prof, check }) {
   return writePost({
     type: topic.type, topicName: topic.name, prompt: topic.prompt, culture: !!topic.culture,
     brand: prof.brand, brand_persona: prof.brand_persona, audience: prof.audience, clinic: prof.clinic,
-    ...recipeFor(topic, prof.products || [], check, seq),
+    ...recipeFor(topic, prof.products || [], check, seq), scene,
     recent: recentOpenings(items, (x) => x.topicId === topic.id, whenTs, check),
   });
 }
@@ -226,19 +228,20 @@ async function runLocked(ctx, out) {
           const id = `wk-${dateKey}-${topic.id}-${time.replace(':', '')}`;
           const items = await currentQ();
           const seq = nextSeq(items, topic.id);
+          const scene = pickScene(items, whenTs, seq);
           try {
-            const text = await writeTopicPost({ topic, seq, whenTs, items, prof, check });
+            const text = await writeTopicPost({ topic, seq, scene, whenTs, items, prof, check });
             if (text) {
               // 產完才重讀佇列、只加這一則:產文那十幾秒內使用者新排的,不會被舊資料蓋掉
               const latest = await readQ();
               if (!latest.some((x) => x.id === id)) {
-                latest.push({ id, text, seq, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs, status: 'pending', mediaId: '', permalink: '', error: '', auto: true });
+                latest.push({ id, text, seq, scene, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs, status: 'pending', mediaId: '', permalink: '', error: '', auto: true });
                 await writeQ(latest);
                 made++;
               }
             }
           } catch (e) {
-            if (e.blocked) await addBlocked({ id, seq, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs }, e);
+            if (e.blocked) await addBlocked({ id, seq, scene, topicId: topic.id, topicName: topic.name, type: topic.type, scheduledTs: whenTs }, e);
             else { unfinished = true; out.weeklyError = errText(e); }
           }
         }
@@ -347,15 +350,16 @@ async function runLocked(ctx, out) {
         const prof = { ...medicalClinicProfile(), ...(await readCanonicalProfile() || {}) };
         const check = makeProductCheck(await readProducts());
         const seq = nextSeq(items, topic.id);
+        const scene = pickScene(items, now, seq);
         let text = ''; let blockedErr = null;
         try {
-          text = await writeTopicPost({ topic, seq, whenTs: now, items, prof, check });
+          text = await writeTopicPost({ topic, seq, scene, whenTs: now, items, prof, check });
         } catch (e) { if (!e.blocked) throw e; blockedErr = e; }
         if (text || blockedErr) {
           // 先記「這一天產過了」再排進佇列。順序反過來的話,佇列寫好、這一步卻沒存成,下一輪會再產一篇。
           // 記的時間對齊上一次(往後推整數個 24 小時),每天就固定在差不多同一個時間產,不會一天比一天晚。
           await patchSettings({ lastAutoTs: prev ? now - ((now - prev) % AUTO_EVERY_MS) : now });
-          const item = { id: `auto-${now}`, seq, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now };
+          const item = { id: `auto-${now}`, seq, scene, topicId: topic.id || '', topicName: topic.name, type: topic.type, scheduledTs: now };
           if (blockedErr) await addBlocked(item, blockedErr);
           else {
             const q = await readQ();
